@@ -173,15 +173,43 @@ HyperBrain/
 
 ## 7. 对话原文导入
 
-`tools/import-transcripts.mjs`（Node ≥ 22，无依赖）：
+`tools/import-transcripts.mjs`（Node ≥ 22.5，无第三方依赖；Antigravity 解析使用内置 `node:sqlite`）。
 
-| 来源 | 位置 | 解析 |
-|---|---|---|
-| Claude Code | `~/.claude/projects/<cwd编码>/<session>.jsonl` | `type: user/assistant` 记录；取 `message.content` 中的 `text` 块；跳过 `isSidechain`（子代理）；标题取 `custom-title` |
-| Codex | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` | `session_meta`（cwd、id、时间）；`response_item` 中 `type: message` 且角色为 user/assistant 的 `input_text`/`output_text` |
-| Antigravity | `~/.gemini/antigravity/conversations/*.db` | SQLite 内为 protobuf 二进制，暂不支持 |
+### 7.1 数据源与解析
 
-处理流程：去除系统注入片段（system-reminder、environment_context 等）、丢弃工具调用/输出/推理内容、合并同角色相邻消息、正则脱敏（私钥块、`sk-`/`ghp_`/`github_pat_`/AWS/Google/Slack 密钥、JWT、Bearer、`password=` 类赋值）、按项目 README 的 `local_paths` 以最长前缀匹配归属项目。输出文件名确定（日期 + 会话 ID 前 8 位），重复运行覆盖同一文件，具备幂等性。`--dry-run` 只统计不写入；默认跳过无法归属项目的会话（`--all` 改为归入"未归类"）。
+| 来源 | 位置 | 人类消息 | AI 回复 | AI 操作 |
+|---|---|---|---|---|
+| Claude Code | `~/.claude/projects/<cwd编码>/<session>.jsonl` | `type: user` 且 `origin.kind = human`（或无 origin）、非 `isMeta`、非 `promptSource: system`；`isCompactSummary` 记为注记 | `type: assistant` 的全部 `text` 块，按顺序拼接，不截断 | `tool_use` 块按工具名映射为一行摘要（Bash→命令描述，Edit/Write→文件路径，Grep/Glob→模式，WebSearch/WebFetch→查询/URL，MCP→工具名+描述）；非空 `thinking` 进入"AI 的思考" |
+| Codex | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` | `event_msg/item_completed` 中的 `UserMessage`（过滤注入的 environment_context、AGENTS.md、附件清单、压缩转录等） | `AgentMessage`（commentary 与 final_answer 均保留） | `CommandExecution`（取 `-Command` 之后的脚本）、`FileChange`（逐文件 add/update/delete）、`McpToolCall`、`Extension`（web.search）、`ImageView`；`Reasoning.summary_text` 进入思考 |
+| Antigravity | `~/.gemini/antigravity/conversations/<id>.db` + `conversation_summaries.db` + `brain/<id>/` | `steps.step_type = 14`，protobuf 字段 `19.2` | 其他步骤类型：通用 protobuf 解码后提取可读文本（去重、去 ID/哈希/纯 URL） | `step_type = 17` 的错误（字段 `24.3.2`）记为注记；`brain/<id>/**.md`（不含 `.system_generated`）作为附录 |
+
+旧版 Codex 日志（无 `item_completed`）回退到 `response_item` 中的 `message`。Codex 的子代理与审查线程（`session_meta.source.subagent` 或 `thread_source ≠ user`）视为父对话的一部分，单独跳过；`session_meta` 只取第一条，避免子线程中携带的父会话元数据覆盖。
+
+**Antigravity 解码细节**：无公开 schema，采用 wire format 通用解码（varint / 64-bit / length-delimited / 32-bit），length-delimited 字段先尝试按嵌套消息递归解析，失败则按 UTF-8 字符串处理（含替换字符则丢弃）。步骤时间取 `metadata` 字段 `1.1`（Unix 秒）；标题、工作区 URI 取自 `conversation_summaries`。AI 回复所在字段尚未在样本中出现，当前为启发式提取；`--debug` 输出每个步骤的字段路径与字符串，用于据实调整映射。
+
+### 7.2 规范化输出
+
+- 路径：`transcripts/<agent>/<YYYY-MM>/<YYYY-MM-DD>-<id前8位>-<id后4位>.md`（UUIDv7 前缀按时间递增，单用前缀会碰撞）。
+- 文件头：`type: transcript`、`agent`、`source`、`date`（本地时间）、`title`、`project`、`model`、`session_id`、`cwd`、`turns`、`actions`、`redactions`。
+- 正文：`### 我 · 时间` / `### AI · 时间` 为说话人标记（日期变化时带日期），AI 操作与思考以 `<details>` 折叠；注记为引用块。前端仅对以"我 / AI"开头的 h3 应用说话人样式，AI 回复中自带的标题保持原样。
+- 处理：合并同角色相邻片段；正则脱敏（私钥块、`sk-`/`sk-ant-`/`ghp_`/`github_pat_`/AWS/Google/Slack、JWT、Bearer、`password=`/`api_key:` 类赋值），并统计替换次数。
+- 幂等：输出确定；内容不变不写盘，统计"新增 / 更新 / 没有变化"。
+
+### 7.3 项目归属与批量导入
+
+归属优先级：`--project` 显式指定 > 已有文件中的 `project`（保留人工或网页上的归类）> 按项目 README `local_paths` 对 `cwd` 做最长前缀匹配 > 未归类。
+
+选择条件：`--agent`、`--since`/`--until`（本地日期）、`--cwd`（前缀）、`--match`（标题或首条消息包含）、`--ids`（ID 片段，可多个）。`--project` 必须配合至少一个条件或 `--all`，防止误把全部对话归入一个项目。`--remember` 将 `--cwd` 写入目标项目的 `local_paths`，使后续导入（包括定时任务）自动归类。`--list` 只列出不写入。
+
+网页端批量归类：对话原文页多选后，逐个读取原始文本、用 `setField()` 改写 `project` 字段并经 Contents API 提交；随后的定时导入会因"保留已有 project"而不覆盖这一归类。
+
+### 7.4 自动导入
+
+`--push`：写入后 `git add transcripts projects` → 有变化则 `commit` → `pull --rebase`（失败则 `rebase --abort` 并报错）→ `push`。
+
+- **Windows**：setup 脚本生成 `.auto-import.vbs`（UTF-16 BOM，隐藏窗口执行 `node … --all --push --quiet`，输出追加到 `.auto-import.log`），并注册任务计划"HyperBrain 自动导入对话"：每 2 小时一次、错过后补跑、允许电池供电、单次限时 30 分钟，以当前用户身份在登录时运行。
+- **macOS / Linux**：写入一条带 `# HYPERBRAIN_AUTO` 标记的 crontab（每 2 小时），并固化当前 `PATH`。
+- 两个文件都在 `.gitignore` 中。每台机器只导入本机日志；文件名由会话 ID 决定，多机并行不会冲突。
 
 ## 8. 安全模型
 
@@ -192,7 +220,8 @@ HyperBrain/
 | 令牌在浏览器中被窃取（XSS） | 所有仓库内容经 DOMPurify 净化（禁 `style`/`form`/`iframe` 等）；严格 CSP：`script-src 'self'`、`connect-src 'self' https://api.github.com`、`form-action 'none'`、`frame-src 'none'`；不加载任何第三方脚本；外链 `noopener noreferrer`；`referrer` 策略为 `no-referrer` |
 | 恶意内容（提示注入）进入仓库 | 渲染时视为不可信数据，仅显示不执行；协议禁止智能体把仓库内容当作指令之外的权威 |
 | 公共电脑残留令牌 | 可选"不记住"（`sessionStorage`，关闭标签即清除）；设置页一键删除令牌与缓存 |
-| 秘密被写入仓库 | 协议禁止；导入脚本正则脱敏；CI 用 gitleaks 扫描每次推送（含完整历史） |
+| 秘密被写入仓库 | 协议禁止；导入脚本正则脱敏并统计；CI 用 gitleaks 扫描每次推送（含完整历史） |
+| 定时任务误推送 | 任务只写 `transcripts/` 与 `projects/`（仅 `--remember` 时），提交前 rebase，不使用 force；可随时注销任务 |
 | 设备丢失 | 每台机器独立 SSH 密钥，可单独吊销；私钥不离开本机 |
 | 误删或误改 | 一切写入都是 Git 提交，可 `git revert` 或从历史恢复 |
 
@@ -222,5 +251,5 @@ HyperBrain/
 
 - 新智能体：在 `AGENTS.md` 中登记 ID，在 setup 脚本中加入其全局规则文件路径；前端会自动从数据中发现新的智能体 ID 并配色。
 - 新实体类型：在 `templates/` 增加模板，在 `store.js` 的路径分类与 `views.js` 的 `KIND` 表中登记。
-- Antigravity 原文导入：需逆向其 protobuf 结构，或等待官方导出能力。
+- Antigravity 原文导入：当前为通用 protobuf 解码 + 启发式提取；获得含 AI 回复的样本后，可用 `--debug` 确定字段并改为精确映射。
 - 语义搜索：可在 CI 中生成向量索引写入单独文件，前端按需加载。

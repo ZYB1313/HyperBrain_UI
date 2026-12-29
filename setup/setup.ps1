@@ -133,6 +133,44 @@ foreach ($t in $targets) {
   else { Say "  没有发现 $($t.Name)，跳过（以后装了再运行一次本脚本即可）。" 'DarkGray' }
 }
 
+# 6. 自动导入对话原文（可选）
+Write-Host ''
+Write-Host '[附加] 自动导入对话原文' -ForegroundColor Magenta
+$auto = $env:HYPERBRAIN_AUTO
+if (-not $auto) {
+  $a = Read-Host '每 2 小时自动把 Claude Code、Codex、Antigravity 的对话原文导入第二大脑并推送到 GitHub？(Y/n)'
+  if ($a -match '^(n|no|否)$') { $auto = '0' } else { $auto = '1' }
+}
+$taskName = 'HyperBrain 自动导入对话'
+if ($auto -eq '1') {
+  $node = Get-Command node -ErrorAction SilentlyContinue
+  if (-not $node) {
+    Say '没有找到 Node.js（需要 22.5 以上版本）。请从 https://nodejs.org 安装后重新运行本脚本，自动导入才能开启。' 'Yellow'
+  } else {
+    $vbs = Join-Path $Dir '.auto-import.vbs'
+    $logFile = Join-Path $Dir '.auto-import.log'
+    $script = Join-Path $Dir 'tools\import-transcripts.mjs'
+    $vbsText = @"
+' 由 HyperBrain 配置脚本生成：隐藏窗口运行对话导入，结果写入 .auto-import.log
+Set sh = CreateObject("WScript.Shell")
+q = Chr(34)
+sh.CurrentDirectory = "$Dir"
+sh.Run "cmd /c " & q & q & "$($node.Source)" & q & " " & q & "$script" & q & " --all --push --quiet >> " & q & "$logFile" & q & " 2>&1" & q, 0, True
+"@
+    [IO.File]::WriteAllText($vbs, $vbsText, (New-Object System.Text.UnicodeEncoding($false, $true)))
+    $action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument "`"$vbs`""
+    $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(10) -RepetitionInterval (New-TimeSpan -Hours 2) -RepetitionDuration (New-TimeSpan -Days 3650)
+    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 30)
+    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Description 'HyperBrain：定时导入各 AI 智能体的对话原文并推送到 GitHub' -Force | Out-Null
+    Say "已开启：每 2 小时自动导入一次（任务计划程序里的「$taskName」）。运行记录在 $logFile" 'Green'
+    Say "  想立刻导入一次：Start-ScheduledTask -TaskName '$taskName'"
+    Say "  想关闭：Unregister-ScheduledTask -TaskName '$taskName' -Confirm:`$false"
+  }
+} else {
+  if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false; Say '已关闭自动导入。' }
+  else { Say '没有开启自动导入。以后想开启，重新运行本脚本即可。' 'DarkGray' }
+}
+
 Write-Host ''
 Say '==== 全部完成！====' 'Green'
 Say "第二大脑文件夹：$Dir"

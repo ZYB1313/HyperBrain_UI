@@ -33,7 +33,7 @@ function row(it, { showProject = true } = {}) {
   return `<a class="row" href="${fileHref(it.path)}">
     <span class="dot" style="background:${agentColor(it.agent || 'other')}"></span>
     <span class="row-main"><span class="row-title">${esc(it.title)}</span>
-      <span class="row-sub">${esc(plain(it.body, 110))}</span></span>
+      <span class="row-sub">${esc(plain(it.kind === 'transcript' ? it.body.replace(/^###\s+(我|AI)\b[^\n]*$/gm, '').replace(/<\/?(details|summary)[^>]*>/g, ' ') : it.body, 110))}</span></span>
     <span class="row-meta"><span class="kind k-${k}">${KIND[k] || k}</span>
       ${showProject && it.project ? `<span>${esc(projName(it.project))}</span>` : ''}
       ${it.agent ? `<span>${esc(agentName(it.agent))}</span>` : ''}
@@ -344,13 +344,26 @@ export function fileView(path) {
       ${it.truncated ? `<div class="center"><button class="btn primary" id="more">加载完整对话原文</button></div>` : ''}
       ${backlinks.length ? `<section class="card"><h2>引用了这篇的文件</h2><div class="rows">${backlinks.map((b) => row(b)).join('')}</div></section>` : ''}`,
     mount(el) {
-      el.querySelector('#copy').addEventListener('click', async () => { await navigator.clipboard.writeText(it.body); toast('已复制'); });
+      const bodyEl = el.querySelector('#body');
+      let fullBody = it.body;
+      // Speaker labels in transcripts are "### 我 · time" / "### AI · time"; style only those, not the AI's own headings.
+      const markSpeakers = () => {
+        if (it.kind !== 'transcript') return;
+        for (const h of bodyEl.querySelectorAll('h3')) {
+          const t = h.textContent.trim();
+          if (/^我(\s·|$)/.test(t)) h.classList.add('spk', 'me');
+          else if (/^AI(\s·|$)/.test(t)) h.classList.add('spk', 'ai');
+        }
+      };
+      markSpeakers();
+      el.querySelector('#copy').addEventListener('click', async () => { await navigator.clipboard.writeText(fullBody); toast('已复制'); });
       const more = el.querySelector('#more');
-      if (more) more.addEventListener('click', async () => {
-        more.disabled = true; more.textContent = '加载中…';
-        try { el.querySelector('#body').innerHTML = renderMarkdown(await loadFullBody(path), path); more.remove(); }
+      const loadMore = async () => {
+        more.disabled = true; more.textContent = '正在加载完整对话…';
+        try { fullBody = await loadFullBody(path); bodyEl.innerHTML = renderMarkdown(fullBody, path); markSpeakers(); more.remove(); }
         catch (e) { toast(e.message, 'err'); more.disabled = false; more.textContent = '加载完整对话原文'; }
-      });
+      };
+      if (more) { more.addEventListener('click', loadMore); if (state.mode === 'live') loadMore(); }
       if (it.kind === 'prompt') for (const pre of el.querySelectorAll('pre')) {
         const b = document.createElement('button'); b.className = 'btn small copy-code'; b.textContent = '复制';
         b.onclick = async () => { await navigator.clipboard.writeText(pre.innerText); toast('提示词已复制'); };
@@ -507,16 +520,56 @@ export function transcripts(params) {
   const n = needData(); if (n) return n;
   const agent = params.get('agent') || '';
   const proj = params.get('project') || '';
+  const text = (params.get('q') || '').toLowerCase();
   const all = state.model.items.filter((i) => i.kind === 'transcript');
-  const list = all.filter((i) => (!agent || i.agent === agent) && (!proj || (proj === '_none' ? !i.project : i.project === proj)));
+  const list = all.filter((i) => (!agent || i.agent === agent) && (!proj || (proj === '_none' ? !i.project : i.project === proj))
+    && (!text || (i.title + '\n' + (i.meta.cwd || '') + '\n' + i.body).toLowerCase().includes(text)));
   const q = (k, v) => { const p = new URLSearchParams(params); p.set(k, v); return '#/transcripts?' + p.toString(); };
+  const opts = state.model.projects.filter((p) => p.exists).map((p) => `<option value="${esc(p.slug)}">${esc(p.name)}</option>`).join('');
   return {
     title: '对话原文',
-    html: `<div class="page-head"><h1>对话原文</h1><p class="muted">你发给 AI 的话和 AI 的回复，由导入脚本从各智能体的本地记录生成。</p></div>
+    html: `<div class="page-head"><h1>对话原文</h1><p class="muted">你发给 AI 的每一句话和 AI 的完整回复，由导入脚本从 Claude Code、Codex、Antigravity 的本地记录生成。勾选多段对话，可以一次性归入某个项目。</p></div>
       <div class="filters"><a class="chip ${!agent ? 'on' : ''}" href="${q('agent', '')}">全部</a>${[...new Set(all.map((i) => i.agent))].map((a) => `<a class="chip ${a === agent ? 'on' : ''}" href="${q('agent', a)}">${esc(agentName(a))}</a>`).join('')}
-        <select id="proj"><option value="">全部项目</option><option value="_none" ${proj === '_none' ? 'selected' : ''}>未归类</option>${state.model.projects.map((p) => `<option value="${esc(p.slug)}" ${p.slug === proj ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></div>
-      <div class="rows card">${list.map((i) => row(i)).join('') || empty('还没有导入对话原文。', '<a class="btn" href="#/guide">怎么导入？</a>')}</div>`,
-    mount(el) { el.querySelector('#proj').addEventListener('change', (e) => { location.hash = q('project', e.target.value); }); },
+        <select id="proj"><option value="">全部项目</option><option value="_none" ${proj === '_none' ? 'selected' : ''}>未归类</option>${state.model.projects.map((p) => `<option value="${esc(p.slug)}" ${p.slug === proj ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select>
+        <form id="tq" class="inline-search"><input id="tqi" value="${esc(params.get('q') || '')}" placeholder="按标题、文件夹或内容筛选…"></form></div>
+      <div class="batch card" id="batch">
+        <label class="check"><input type="checkbox" id="all"> 全选当前列表（${list.length} 段）</label>
+        <span class="muted" id="count">已选 0 段</span>
+        <select id="target"><option value="">归入哪个项目？</option>${opts}<option value="_none">（移出项目，设为未归类）</option></select>
+        <button class="btn primary" id="apply" disabled>批量归入</button>
+      </div>
+      <div class="rows card">${list.map((i) => `<div class="row-pick"><input type="checkbox" class="pick" data-path="${esc(i.path)}" aria-label="选择 ${esc(i.title)}">${row(i)}</div>`).join('') || empty('还没有导入对话原文。', '<a class="btn" href="#/guide">怎么导入？</a>')}</div>`,
+    mount(el) {
+      el.querySelector('#proj').addEventListener('change', (e) => { location.hash = q('project', e.target.value); });
+      el.querySelector('#tq').addEventListener('submit', (e) => { e.preventDefault(); location.hash = q('q', el.querySelector('#tqi').value.trim()); });
+      const picks = [...el.querySelectorAll('.pick')];
+      const allBox = el.querySelector('#all'), apply = el.querySelector('#apply'), target = el.querySelector('#target'), count = el.querySelector('#count');
+      const sync = () => { const k = picks.filter((p) => p.checked).length; count.textContent = `已选 ${k} 段`; apply.disabled = !k || !target.value; allBox.checked = k && k === picks.length; };
+      picks.forEach((p) => p.addEventListener('change', sync));
+      allBox.addEventListener('change', () => { picks.forEach((p) => { p.checked = allBox.checked; }); sync(); });
+      target.addEventListener('change', sync);
+      apply.addEventListener('click', async () => {
+        const chosen = picks.filter((p) => p.checked).map((p) => p.dataset.path);
+        const slug = target.value === '_none' ? '' : target.value;
+        const name = slug ? projName(slug) : '未归类';
+        if (!confirm(`把 ${chosen.length} 段对话归入"${name}"？每段会在 GitHub 上生成一次提交。`)) return;
+        apply.disabled = true;
+        let done = 0;
+        try {
+          for (const path of chosen) {
+            apply.textContent = `处理中 ${done + 1}/${chosen.length}…`;
+            const raw = await rawText(path);
+            await saveFile(path, setField(raw, 'project', slug), `web: 对话原文归入 ${slug || '未归类'}`);
+            done++;
+          }
+          toast(`已把 ${done} 段对话归入"${name}"${state.mode === 'demo' ? '（示例模式）' : ''}`);
+          window.dispatchEvent(new HashChangeEvent('hashchange'));
+        } catch (e) {
+          toast(`已完成 ${done} 段，之后出错：${e.message}`, 'err');
+          apply.textContent = '批量归入'; apply.disabled = false;
+        }
+      });
+    },
   };
 }
 
