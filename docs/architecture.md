@@ -1,0 +1,226 @@
+# 技术架构
+
+本文描述 HyperBrain 的系统设计、数据模型、组件实现、安全模型与运维方式，面向需要维护或扩展本系统的开发者（包括 AI 智能体）。
+
+## 1. 设计目标与约束
+
+| 目标 | 实现方式 |
+|---|---|
+| 零服务器、零运维 | 纯静态前端 + GitHub 作为唯一后端（存储、版本、鉴权、CI） |
+| 任意设备可访问 | GitHub Pages 托管前端；浏览器直连 GitHub REST API |
+| 数据私有 | 数据与前端分仓：数据在私有仓库，Pages 仓库只含代码 |
+| 多智能体直接读写 | 数据即 Git 仓库中的 Markdown；智能体用原生 `git` 通过 SSH 读写 |
+| 人与机器都可读 | 单一格式：UTF-8 Markdown + YAML 子集文件头 |
+| 可审计、可回滚 | 每次写入都是一次 Git 提交 |
+| 最少依赖 | 前端无构建步骤、无框架；仅内置两个审计良好的库（marked、DOMPurify） |
+
+关键约束：GitHub Pages 在非 Enterprise 套餐下**始终公开**，无法做访问控制。因此任何数据都不得进入 Pages 发布的产物。
+
+## 2. 总体架构
+
+```
+                ┌──────────────────────────────────────────────┐
+                │        GitHub: ZYB1313/HyperBrain (private)   │
+                │  projects/  prompts/  transcripts/  inbox.md  │
+                │  AGENTS.md  index.json  .github/workflows/    │
+                └───────▲───────────────▲───────────────▲───────┘
+         git over SSH   │               │ REST API      │ Actions
+       (per-machine key)│               │ (fine-grained │ (GITHUB_TOKEN)
+                        │               │  PAT, CORS)   │
+┌───────────────────────┴──┐   ┌────────┴────────────┐  ├─ build-index → index.json
+│ Local agents              │   │ Browser             │  └─ secret-scan (gitleaks)
+│ Claude Code / Codex /     │   │ SPA served from     │
+│ Antigravity               │   │ zyb1313.github.io/  │
+│ global rules → AGENTS.md  │   │ HyperBrain_UI       │
+└───────────────────────────┘   └────────▲────────────┘
+                                         │ static files only
+                          ┌──────────────┴──────────────┐
+                          │ GitHub: ZYB1313/HyperBrain_UI│
+                          │ (public, Pages, no data)     │
+                          └──────────────────────────────┘
+```
+
+三条数据通路：
+
+1. **智能体 ↔ 数据仓库**：本地克隆，`git pull --rebase` / `git push`，SSH 认证（每台机器独立 ed25519 密钥，挂在 GitHub 账号上）。
+2. **浏览器 ↔ 数据仓库**：前端以 `Authorization: Bearer <fine-grained PAT>` 直接调用 `api.github.com`（该 API 支持 CORS）。
+3. **CI ↔ 数据仓库**：GitHub Actions 在每次推送后重建 `index.json` 并执行密钥扫描。
+
+## 3. 仓库与数据模型
+
+### 3.1 目录结构（数据仓库）
+
+```
+HyperBrain/
+├─ AGENTS.md                 智能体读写协议（单一事实来源）
+├─ CLAUDE.md                 "@AGENTS.md"（Claude Code 的导入语法）
+├─ GEMINI.md                 指向 AGENTS.md（Antigravity / Gemini 系）
+├─ README.md
+├─ inbox.md                  收件箱（追加式）
+├─ index.json                CI 生成的聚合索引（勿手改）
+├─ projects/<slug>/
+│  ├─ README.md              项目实体（type: project）
+│  ├─ sessions/*.md          会话记录（type: session）
+│  └─ docs/**.md             文档（type: doc | decision | bug）
+├─ prompts/*.md              提示词（type: prompt）
+├─ transcripts/<agent>/<YYYY-MM>/*.md   导入的对话原文（type: transcript）
+├─ templates/                各类型模板
+├─ tools/                    frontmatter.mjs, build-index.mjs, import-transcripts.mjs
+├─ setup/                    新机器配置脚本（与 UI 仓库中的副本相同）
+└─ .github/workflows/        build-index.yml, secret-scan.yml
+```
+
+### 3.2 实体与文件头字段
+
+文件头为 YAML 的一个子集：`key: value`、行内列表 `key: [a, b]`、块列表（`key:` 后接 `- item`）、单/双引号字符串、行尾 `#` 注释。不支持嵌套映射，这是有意的简化，保证两端（Node 与浏览器）用同一个约 80 行的解析器即可。
+
+| 实体 | 路径 | 关键字段 |
+|---|---|---|
+| project | `projects/<slug>/README.md` | `name` `status`(active/paused/done/idea/archived) `started` `repos[]` `agents[]` `tags[]` `local_paths[]` |
+| session | `projects/<slug>/sessions/YYYY-MM-DD-HHMM-<agent>-<title>.md` | `date` `agent` `model` `title` `tags[]` `duration_min` `tokens` `cost_usd` `commits[]` |
+| doc | `projects/<slug>/docs/**.md` | `type`(doc/decision/bug) `date` `title` `agent` `tags[]` |
+| transcript | `transcripts/<agent>/<YYYY-MM>/<date>-<id8>.md` | `agent` `date` `title` `project` `model` `session_id` `cwd` `turns` |
+| prompt | `prompts/*.md` | `title` `rating`(1–5) `agents[]` `tags[]` |
+| inbox | `inbox.md` | — |
+
+推断规则（字段缺失时）：类型由路径决定；会话的 `date` 与 `agent` 可从文件名解析；标题依次取 `title` → `name` → 第一个 `#` 标题 → 文件名。
+
+### 3.3 关系
+
+- **归属**：由路径隐式表达（`projects/<slug>/…`）；对话原文用 `project` 字段。
+- **引用**：正文中的相对 Markdown 链接（`[x](../docs/a.md)`）被解析为有向边，用于知识图谱与"反向链接"。
+- **智能体**：`agent` 字段（产出者）与项目的 `agents[]`（授权列表）。
+- **仓库**：项目的 `repos[]`（`owner/name`），用于外链与提交记录拉取。
+- **标签**：`tags[]`，在图谱中成为共享节点，在搜索中以 `#tag` 命中。
+
+### 3.4 会话正文结构
+
+会话记录约定六个二级标题：我的需求、AI 做了什么、结果、决定与原因、问题与解决、下一步。项目 README 约定：当前进展、下一步、关键背景。前端通过二级标题定位小节（例如项目卡片上展示"下一步"的前两条）。
+
+## 4. 智能体集成
+
+### 4.1 协议
+
+`AGENTS.md` 是唯一的协议文本，定义：上下文读取顺序、何时写会话记录、可写区域白名单、禁止写入秘密、文件格式、提交与推送流程。各工具的入口文件只做转发：
+
+| 智能体 | 仓库内入口 | 全局入口（setup 脚本写入，带 `HYPERBRAIN:BEGIN/END` 标记块） |
+|---|---|---|
+| Claude Code | `CLAUDE.md`（`@AGENTS.md` 导入） | `~/.claude/CLAUDE.md` |
+| Codex | `AGENTS.md` | `~/.codex/AGENTS.md` |
+| Antigravity | `GEMINI.md` | `~/.gemini/GEMINI.md` |
+
+全局入口的作用是：智能体在**其他项目仓库**中工作时，也知道第二大脑的本地路径并按协议记录。setup 脚本以幂等方式替换标记块，不影响文件中的其他内容。
+
+### 4.2 并发与冲突
+
+多个智能体与网页可能同时写入。降低冲突的手段：
+
+- **写入隔离**：会话文件按"时间戳 + 智能体 ID + 标题"命名，几乎不可能撞名；智能体不修改他人的会话文件。
+- **追加式**：时间线由会话文件推导，不存在需要多方修改的中心时间线文件；`inbox.md` 只追加。
+- **Git 层**：协议要求 `pull --rebase` 后推送，禁止 `--force`。
+- **网页层**：Contents API 的 `PUT` 必须携带文件当前 blob SHA，若服务端 SHA 已变化则返回 409/422，前端提示刷新，并把用户编辑内容复制到剪贴板，实现乐观并发控制。
+- **索引**：`index.json` 只由 CI 写，CI 推送失败时自动 rebase、重建、重试（最多 3 次），并以 `concurrency` 组串行化。
+
+### 4.3 权限模型
+
+项目 README 的 `agents[]` 是授权列表，网页的"智能体权限"页面以矩阵方式编辑它（逐项目修改文件头单个字段，保留其余文本不变）。这是**协作约定**而非访问控制：SSH 密钥对整个仓库生效，具备 shell 能力的智能体技术上可读取全部内容。需要强隔离的内容应放入单独仓库，并为对应机器或智能体单独授权。
+
+## 5. 前端（HyperBrain_UI）
+
+### 5.1 技术选择
+
+- 原生 ES Modules，无打包、无框架、无 npm 运行时依赖，GitHub Pages 直接托管源文件（`.nojekyll` 关闭 Jekyll 处理）。
+- 内置第三方库（位于 `vendor/`，随仓库版本化，不从 CDN 加载）：`marked` 15（Markdown 解析）、`DOMPurify` 3（HTML 净化）。
+- 图表（热力图、泳道时间线、条形图）与力导向知识图谱均为手写 SVG，无图表库。
+
+### 5.2 模块
+
+| 模块 | 职责 |
+|---|---|
+| `js/app.js` | 外壳、导航、哈希路由、加载流程、状态栏、未保存离开保护 |
+| `js/github.js` | REST 客户端、令牌与配置存储、UTF-8 ⇄ Base64、速率限制读数 |
+| `js/store.js` | 加载（树 → 索引 → 差量 blob）、IndexedDB 缓存、写入、领域模型构建、文件头字段原位修改 |
+| `js/frontmatter.js` | 文件头解析器（与 `tools/frontmatter.mjs` 同源） |
+| `js/md.js` | Markdown 渲染与净化、站内链接改写、纯文本摘要 |
+| `js/charts.js` | 热力图、泳道时间线、条形图；智能体与项目配色 |
+| `js/graph.js` | 力导向图（O(n²) 斥力 + 弹簧 + 向心力，带冷却），拖拽、平移、缩放、邻接高亮 |
+| `js/views.js` | 所有页面：仪表盘、项目、时间线、图谱、搜索、文件、编辑器、新建、权限矩阵、提示词、对话原文、文档页、设置 |
+
+### 5.3 读取算法
+
+1. `GET /repos/{o}/{r}/git/trees/{branch}?recursive=1`：一次请求拿到全部路径与 blob SHA。
+2. 若树中存在 `index.json` 且其 SHA 与本地缓存记录不同，则通过 `git/blobs/{sha}` 读取并合并进缓存。
+3. 对受跟踪的 Markdown（`projects/` `prompts/` `transcripts/` `inbox.md`），凡缓存中 SHA 与树中不一致的，按 8 路并发读取 blob 并在浏览器端解析。
+4. 结果写回 IndexedDB（以 `owner/repo@branch` 为键）。之后每次打开：通常只需 1 次树请求 + 0 次 blob 请求。
+
+这一设计使 `index.json` 成为**可选的加速层**：即使索引滞后或缺失，前端也能按 SHA 差量自愈，结果始终与仓库一致。对话原文在索引与缓存中只保留前 4000 字符，完整内容按需读取。
+
+### 5.4 写入
+
+`PUT /repos/{o}/{r}/contents/{path}`，正文为 UTF-8 编码后 Base64，携带 `sha`（更新）或不携带（新建），提交信息形如 `web: 更新 <path>`。写入成功后用响应中的新 SHA 更新本地树与模型，无需整体重载。权限矩阵等结构化修改通过 `setField()` 仅替换文件头中的目标行，保持用户手写格式。
+
+### 5.5 路由
+
+哈希路由：`#/`、`#/projects`、`#/project/<slug>`、`#/timeline`、`#/graph`、`#/search?q=`、`#/file/<path>`、`#/edit/<path>`、`#/new?type=`、`#/agents`、`#/prompts`、`#/transcripts`、`#/guide`、`#/architecture`、`#/settings`。哈希路由无需服务端回退配置，适合 Pages。
+
+### 5.6 示例模式
+
+`demo/index.json` 为合成数据，格式与真实索引相同，用于无令牌体验与离线测试；示例模式下的写入只修改内存。
+
+## 6. 索引流水线
+
+`build-index.yml`：在 `main` 分支推送（忽略仅 `index.json` 的变更）时运行 `node tools/build-index.mjs`。脚本遍历受跟踪文件，计算 Git blob SHA（`sha1("blob <len>\0" + bytes)`，与 Git 树中的 SHA 一致，从而支持前端差量比对），输出 `{ version, generated, files: { path: { sha, meta, body, truncated } } }`。提交带 `[skip ci]`；由 `GITHUB_TOKEN` 产生的推送本身不会再次触发工作流，避免循环。`.gitattributes` 强制 LF，保证不同平台计算出的 SHA 一致。
+
+## 7. 对话原文导入
+
+`tools/import-transcripts.mjs`（Node ≥ 22，无依赖）：
+
+| 来源 | 位置 | 解析 |
+|---|---|---|
+| Claude Code | `~/.claude/projects/<cwd编码>/<session>.jsonl` | `type: user/assistant` 记录；取 `message.content` 中的 `text` 块；跳过 `isSidechain`（子代理）；标题取 `custom-title` |
+| Codex | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` | `session_meta`（cwd、id、时间）；`response_item` 中 `type: message` 且角色为 user/assistant 的 `input_text`/`output_text` |
+| Antigravity | `~/.gemini/antigravity/conversations/*.db` | SQLite 内为 protobuf 二进制，暂不支持 |
+
+处理流程：去除系统注入片段（system-reminder、environment_context 等）、丢弃工具调用/输出/推理内容、合并同角色相邻消息、正则脱敏（私钥块、`sk-`/`ghp_`/`github_pat_`/AWS/Google/Slack 密钥、JWT、Bearer、`password=` 类赋值）、按项目 README 的 `local_paths` 以最长前缀匹配归属项目。输出文件名确定（日期 + 会话 ID 前 8 位），重复运行覆盖同一文件，具备幂等性。`--dry-run` 只统计不写入；默认跳过无法归属项目的会话（`--all` 改为归入"未归类"）。
+
+## 8. 安全模型
+
+| 威胁 | 措施 |
+|---|---|
+| 公开网页泄露数据 | 数据与前端分仓；前端仓库不含任何数据或令牌；页面 `noindex` |
+| 令牌被滥用 | fine-grained PAT，仅授权单一仓库、仅 Contents 读写、设有效期；可在 GitHub 一键吊销 |
+| 令牌在浏览器中被窃取（XSS） | 所有仓库内容经 DOMPurify 净化（禁 `style`/`form`/`iframe` 等）；严格 CSP：`script-src 'self'`、`connect-src 'self' https://api.github.com`、`form-action 'none'`、`frame-src 'none'`；不加载任何第三方脚本；外链 `noopener noreferrer`；`referrer` 策略为 `no-referrer` |
+| 恶意内容（提示注入）进入仓库 | 渲染时视为不可信数据，仅显示不执行；协议禁止智能体把仓库内容当作指令之外的权威 |
+| 公共电脑残留令牌 | 可选"不记住"（`sessionStorage`，关闭标签即清除）；设置页一键删除令牌与缓存 |
+| 秘密被写入仓库 | 协议禁止；导入脚本正则脱敏；CI 用 gitleaks 扫描每次推送（含完整历史） |
+| 设备丢失 | 每台机器独立 SSH 密钥，可单独吊销；私钥不离开本机 |
+| 误删或误改 | 一切写入都是 Git 提交，可 `git revert` 或从历史恢复 |
+
+已知残余风险：SSH 密钥是账号级的，能访问账号下的所有仓库；本机私钥未设密码短语，依赖操作系统账户保护。如需更高安全级别，可改为带密码短语的密钥配合 ssh-agent，或改用仓库级 Deploy key。
+
+## 9. 容量与限制
+
+| 项目 | 限制 | 影响 |
+|---|---|---|
+| REST API 速率 | 认证请求 5000 次/小时 | 正常使用远低于此；首次冷加载 ≈ 1 + 文件数 次请求 |
+| 单文件大小 | Git 推送上限 100 MB；blob API 可读取 ≤ 100 MB | 原始日志应走导入脚本（只保留文本） |
+| 仓库体积 | 建议 < 1 GB | 对话原文是主要增长来源，可按需归档到单独仓库 |
+| 浏览器端搜索 | 全量内存扫描 | 数千文件级别流畅；更大规模可在索引中加入倒排表 |
+| 知识图谱 | O(n²) 斥力 | 约 1000 个节点以内流畅；默认隐藏对话原文节点 |
+| Actions 分钟数 | 私有仓库免费额度 2000 分钟/月 | 每次索引构建约 15–30 秒 |
+
+## 10. 运维
+
+- **新机器**：运行 `setup/setup.ps1`（Windows）或 `setup/setup.sh`（macOS/Linux）。脚本幂等：生成 `~/.ssh/hyperbrain_ed25519`（已存在则复用）、写入 `~/.ssh/config` 的 `github.com` 段、引导添加公钥并以 `ssh -T` 验证、克隆或更新数据仓库、设置仓库级 Git 身份、写入三个智能体的全局规则块。
+- **密钥轮换**：删除 `~/.ssh/hyperbrain_ed25519*` 后重新运行脚本，并在 GitHub 删除旧公钥。
+- **令牌轮换**：在 GitHub 重新生成，网页"设置"中替换；可填写到期日以获得提醒。
+- **备份**：`git clone --mirror git@github.com:ZYB1313/HyperBrain.git` 即完整备份（含全部历史）。
+- **重建索引**：在 Actions 页面手动运行 Build index（`workflow_dispatch`），或本地 `node tools/build-index.mjs`。
+- **更新前端**：修改 `HyperBrain_UI` 并推送，Pages 通常在一分钟内生效；前端与数据格式之间的唯一契约是本文第 3 节。
+
+## 11. 扩展点
+
+- 新智能体：在 `AGENTS.md` 中登记 ID，在 setup 脚本中加入其全局规则文件路径；前端会自动从数据中发现新的智能体 ID 并配色。
+- 新实体类型：在 `templates/` 增加模板，在 `store.js` 的路径分类与 `views.js` 的 `KIND` 表中登记。
+- Antigravity 原文导入：需逆向其 protobuf 结构，或等待官方导出能力。
+- 语义搜索：可在 CI 中生成向量索引写入单独文件，前端按需加载。

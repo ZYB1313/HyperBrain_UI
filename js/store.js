@@ -1,0 +1,308 @@
+// Loads the brain from the private repo (or the bundled demo), keeps it in memory and in IndexedDB,
+// and turns raw files into projects, sessions, documents, transcripts and prompts.
+import { gh, getConfig, GitHubError } from './github.js';
+import { parse } from './frontmatter.js';
+
+const TRACKED = (p) => p.endsWith('.md') && (p.startsWith('projects/') || p.startsWith('prompts/') || p.startsWith('transcripts/') || p === 'inbox.md');
+
+export const state = {
+  mode: 'none',          // 'none' | 'live' | 'demo'
+  cfg: getConfig(),
+  files: new Map(),      // path -> { sha, meta, body, truncated }
+  tree: new Map(),       // path -> sha (all files in repo)
+  indexGenerated: '',
+  loadedAt: null,
+  model: null,
+  error: '',
+};
+
+const listeners = new Set();
+export function onChange(fn) { listeners.add(fn); return () => listeners.delete(fn); }
+function emit() { for (const fn of listeners) fn(); }
+
+// ---------- tiny IndexedDB cache ----------
+function idb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open('hyperbrain', 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('kv');
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+async function cacheGet(key) {
+  try { const db = await idb(); return await new Promise((r) => { const q = db.transaction('kv').objectStore('kv').get(key); q.onsuccess = () => r(q.result); q.onerror = () => r(undefined); }); }
+  catch { return undefined; }
+}
+async function cacheSet(key, value) {
+  try { const db = await idb(); db.transaction('kv', 'readwrite').objectStore('kv').put(value, key); } catch {}
+}
+export async function clearCache() {
+  try { const db = await idb(); db.transaction('kv', 'readwrite').objectStore('kv').clear(); } catch {}
+}
+const cacheKey = (c) => `files:${c.owner}/${c.repo}@${c.branch}`;
+
+// ---------- loading ----------
+export async function loadDemo() {
+  const res = await fetch('demo/index.json', { cache: 'no-store' });
+  const idx = await res.json();
+  state.mode = 'demo';
+  state.files = new Map(Object.entries(idx.files));
+  state.tree = new Map([...state.files].map(([p, f]) => [p, f.sha]));
+  state.indexGenerated = idx.generated;
+  state.loadedAt = new Date();
+  state.error = '';
+  rebuild();
+}
+
+async function pool(items, n, fn) {
+  let i = 0;
+  const workers = Array.from({ length: Math.min(n, items.length) }, async () => { while (i < items.length) { const k = i++; await fn(items[k], k); } });
+  await Promise.all(workers);
+}
+
+export async function loadLive(progress = () => {}) {
+  const cfg = (state.cfg = getConfig());
+  state.error = '';
+  progress('读取仓库文件列表…');
+  let tree;
+  try { tree = await gh.tree(cfg); }
+  catch (e) {
+    if (e instanceof GitHubError && (e.status === 409 || e.status === 404)) {
+      throw new Error(e.status === 409 ? '仓库还是空的，还没有任何提交。' : '找不到仓库或分支，或者令牌没有权限读取它。请在"设置"里检查仓库名、分支和令牌。');
+    }
+    if (e instanceof GitHubError && e.status === 401) throw new Error('令牌无效或已过期，请在"设置"里重新粘贴。');
+    throw e;
+  }
+  state.tree = new Map(tree.tree.filter((t) => t.type === 'blob').map((t) => [t.path, t.sha]));
+
+  const cached = (await cacheGet(cacheKey(cfg))) || {};
+  const known = new Map(Object.entries(cached));
+
+  const idxSha = state.tree.get('index.json');
+  if (idxSha && !(known.get('__index__') === idxSha)) {
+    progress('读取索引…');
+    try {
+      const idx = JSON.parse(await gh.blob(cfg, idxSha));
+      state.indexGenerated = idx.generated || '';
+      for (const [p, f] of Object.entries(idx.files || {})) {
+        const old = known.get(p);
+        if (!old || old.sha !== f.sha || (old.truncated && !f.truncated)) known.set(p, f);
+      }
+      known.set('__index__', idxSha);
+    } catch {}
+  }
+
+  const want = [...state.tree].filter(([p]) => TRACKED(p));
+  const missing = want.filter(([p, sha]) => { const k = known.get(p); return !k || k.sha !== sha; });
+  let done = 0;
+  await pool(missing, 8, async ([p, sha]) => {
+    const text = await gh.blob(cfg, sha);
+    const { meta, body } = parse(text);
+    const isT = p.startsWith('transcripts/');
+    known.set(p, { sha, meta, body: isT ? body.slice(0, 4000) : body, truncated: isT && body.length > 4000 });
+    done++;
+    if (done % 5 === 0 || done === missing.length) progress(`读取文件 ${done}/${missing.length}…`);
+  });
+
+  state.files = new Map(want.map(([p]) => [p, known.get(p)]));
+  const toCache = Object.fromEntries(state.files);
+  if (known.has('__index__')) toCache.__index__ = known.get('__index__');
+  cacheSet(cacheKey(cfg), toCache);
+  state.mode = 'live';
+  state.loadedAt = new Date();
+  rebuild();
+}
+
+export async function loadFullBody(path) {
+  const f = state.files.get(path);
+  if (!f || !f.truncated) return f && f.body;
+  if (state.mode !== 'live') return f.body;
+  const { body } = parse(await gh.blob(state.cfg, f.sha));
+  return body;
+}
+
+// ---------- writing ----------
+export async function saveFile(path, text, message) {
+  const existing = state.files.get(path);
+  const sha = existing ? existing.sha : state.tree.get(path);
+  const { meta, body } = parse(text);
+  if (state.mode === 'demo') {
+    const fake = 'demo-' + Math.random().toString(16).slice(2);
+    state.files.set(path, { sha: fake, meta, body });
+    state.tree.set(path, fake);
+    rebuild();
+    return { demo: true };
+  }
+  let res;
+  try { res = await gh.put(state.cfg, path, text, sha, message || `web: 更新 ${path}`); }
+  catch (e) {
+    if (e instanceof GitHubError && (e.status === 409 || (e.status === 422 && sha))) throw new Error('保存失败：这个文件刚被别人（可能是某个智能体）改过。请刷新后再改，你写的内容已经复制到剪贴板。');
+    if (e instanceof GitHubError && e.status === 422) throw new Error('保存失败：同名文件已经存在，或文件名不合法。');
+    if (e instanceof GitHubError && (e.status === 403 || e.status === 404)) throw new Error('保存失败：令牌没有写入权限。请确认令牌的 Contents 权限是 Read and write。');
+    throw e;
+  }
+  const newSha = res.content.sha;
+  state.files.set(path, { sha: newSha, meta, body });
+  state.tree.set(path, newSha);
+  cacheSet(cacheKey(state.cfg), Object.fromEntries(state.files));
+  rebuild();
+  return res;
+}
+
+// Raw text of a file, reassembled from meta + body when we only hold the parsed form.
+export async function rawText(path) {
+  if (state.mode === 'live' && state.tree.get(path)) return gh.blob(state.cfg, state.tree.get(path));
+  const f = state.files.get(path);
+  if (!f) return '';
+  return serialize(f.meta, f.body);
+}
+
+export function serialize(meta, body) {
+  const lines = ['---'];
+  for (const [k, v] of Object.entries(meta || {})) {
+    if (Array.isArray(v)) lines.push(`${k}: [${v.map(yamlScalar).join(', ')}]`);
+    else lines.push(`${k}: ${yamlScalar(v)}`);
+  }
+  lines.push('---', '');
+  return lines.join('\n') + (body || '');
+}
+function yamlScalar(v) {
+  const s = String(v ?? '');
+  return /^[\w\u4e00-\u9fff .:+\-\/]*$/.test(s) && !/^\s|\s$/.test(s) && !s.includes(': ') ? s : JSON.stringify(s);
+}
+
+// Change one front matter field in raw text, keeping everything else as it is.
+export function setField(text, key, value) {
+  const line = Array.isArray(value) ? `${key}: [${value.map(yamlScalar).join(', ')}]` : `${key}: ${yamlScalar(value)}`;
+  const m = text.match(/^(\uFEFF?---\r?\n)([\s\S]*?)(\r?\n---[ \t]*(?:\r?\n|$))/);
+  if (!m) return `---\n${line}\n---\n\n` + text;
+  const lines = m[2].split(/\r?\n/);
+  const out = [];
+  let replaced = false;
+  for (let i = 0; i < lines.length; i++) {
+    if (new RegExp(`^${key}\\s*:`).test(lines[i])) {
+      out.push(line); replaced = true;
+      while (i + 1 < lines.length && /^\s*-\s+/.test(lines[i + 1])) i++;
+    } else out.push(lines[i]);
+  }
+  if (!replaced) out.push(line);
+  return m[1] + out.join('\n') + m[3] + text.slice(m[0].length);
+}
+
+// ---------- model ----------
+const asList = (v) => (Array.isArray(v) ? v : v ? [v] : []);
+function dateFromName(name) {
+  const m = name.match(/(\d{4}-\d{2}-\d{2})(?:-(\d{2})(\d{2}))?/);
+  return m ? (m[2] ? `${m[1]}T${m[2]}:${m[3]}` : m[1]) : '';
+}
+function agentFromName(name) {
+  const m = name.match(/^\d{4}-\d{2}-\d{2}(?:-\d{4})?-([a-z0-9]+)-/i);
+  return m ? m[1].toLowerCase() : '';
+}
+function titleFrom(meta, body, name) {
+  if (meta.title) return String(meta.title);
+  if (meta.name) return String(meta.name);
+  const h = (body || '').match(/^#\s+(.+)$/m);
+  if (h) return h[1].trim();
+  return name.replace(/\.md$/, '');
+}
+
+export function linksIn(body, fromPath) {
+  const out = [];
+  const re = /\]\(([^)\s#]+\.md)(?:#[^)]*)?\)/g;
+  let m;
+  while ((m = re.exec(body || ''))) {
+    const target = m[1];
+    if (/^[a-z]+:/i.test(target)) continue;
+    out.push(resolvePath(fromPath, target));
+  }
+  return out;
+}
+export function resolvePath(from, rel) {
+  if (rel.startsWith('/')) return rel.slice(1);
+  const parts = from.split('/'); parts.pop();
+  for (const seg of rel.split('/')) {
+    if (seg === '..') parts.pop();
+    else if (seg !== '.' && seg !== '') parts.push(seg);
+  }
+  return parts.join('/');
+}
+
+export function section(body, heading) {
+  const re = new RegExp(`^##\\s+${heading}\\s*$([\\s\\S]*?)(?=^##\\s|(?![\\s\\S]))`, 'm');
+  const m = (body || '').match(re);
+  return m ? m[1].trim() : '';
+}
+
+function rebuild() {
+  const projects = new Map();
+  const items = [];
+  const ensure = (slug) => {
+    if (!projects.has(slug)) projects.set(slug, { slug, path: `projects/${slug}/README.md`, meta: {}, body: '', name: slug, exists: false, sessions: [], docs: [], transcripts: [] });
+    return projects.get(slug);
+  };
+
+  for (const [path, f] of state.files) {
+    if (!f) continue;
+    const meta = f.meta || {};
+    const name = path.split('/').pop();
+    const parts = path.split('/');
+    let kind = 'doc';
+    let project = '';
+    if (parts[0] === 'projects' && parts.length >= 3) {
+      project = parts[1];
+      if (parts.length === 3 && name === 'README.md') kind = 'project';
+      else if (parts[2] === 'sessions') kind = 'session';
+      else kind = 'doc';
+    } else if (parts[0] === 'transcripts') { kind = 'transcript'; project = meta.project || ''; }
+    else if (parts[0] === 'prompts') kind = 'prompt';
+    else if (path === 'inbox.md') kind = 'inbox';
+
+    const item = {
+      path, kind, project,
+      meta, body: f.body || '', truncated: !!f.truncated,
+      title: titleFrom(meta, f.body, name),
+      date: String(meta.date || meta.started || dateFromName(name) || ''),
+      agent: String(meta.agent || (kind === 'session' ? agentFromName(name) : '') || '').toLowerCase(),
+      subtype: String(meta.type || kind),
+      tags: asList(meta.tags).map(String),
+    };
+    items.push(item);
+
+    if (kind === 'project') {
+      const p = ensure(project);
+      Object.assign(p, { meta, body: item.body, name: String(meta.name || project), exists: true, item });
+    } else if (project) {
+      const p = ensure(project);
+      if (kind === 'session') p.sessions.push(item);
+      else if (kind === 'transcript') p.transcripts.push(item);
+      else p.docs.push(item);
+    }
+  }
+
+  const byDate = (a, b) => (b.date || '').localeCompare(a.date || '');
+  for (const p of projects.values()) {
+    p.sessions.sort(byDate); p.docs.sort(byDate); p.transcripts.sort(byDate);
+    p.status = String(p.meta.status || 'active');
+    p.agents = asList(p.meta.agents).map((a) => String(a).toLowerCase());
+    p.repos = asList(p.meta.repos).map(String);
+    p.tags = asList(p.meta.tags).map(String);
+    const dates = [...p.sessions, ...p.docs, ...p.transcripts].map((x) => x.date).filter(Boolean).sort();
+    p.lastActivity = dates[dates.length - 1] || String(p.meta.started || '');
+    p.activityCount = p.sessions.length + p.transcripts.length;
+  }
+
+  const agents = new Set(['claude', 'codex', 'antigravity']);
+  for (const it of items) if (it.agent) agents.add(it.agent);
+  for (const p of projects.values()) p.agents.forEach((a) => agents.add(a));
+
+  state.model = {
+    items: items.sort(byDate),
+    projects: [...projects.values()].sort((a, b) => (b.lastActivity || '').localeCompare(a.lastActivity || '')),
+    agents: [...agents],
+    byPath: new Map(items.map((i) => [i.path, i])),
+  };
+  emit();
+}
+
+export function project(slug) { return state.model && state.model.projects.find((p) => p.slug === slug); }
