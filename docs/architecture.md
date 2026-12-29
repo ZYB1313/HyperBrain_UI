@@ -56,6 +56,7 @@ HyperBrain/
 ├─ CLAUDE.md                 "@AGENTS.md"（Claude Code 的导入语法）
 ├─ GEMINI.md                 指向 AGENTS.md（Antigravity / Gemini 系）
 ├─ README.md
+├─ hyperbrain.json           总开关与智能体登记表（网页设置页编辑）
 ├─ inbox.md                  收件箱（追加式）
 ├─ index.json                CI 生成的聚合索引（勿手改）
 ├─ projects/<slug>/
@@ -76,7 +77,7 @@ HyperBrain/
 
 | 实体 | 路径 | 关键字段 |
 |---|---|---|
-| project | `projects/<slug>/README.md` | `name` `status`(active/paused/done/idea/archived) `started` `repos[]` `agents[]` `tags[]` `local_paths[]` |
+| project | `projects/<slug>/README.md` | `name` `aliases[]` `status`(active/paused/done/idea/archived) `started` `repos[]` `agents[]` `tags[]` `local_paths[]` |
 | session | `projects/<slug>/sessions/YYYY-MM-DD-HHMM-<agent>-<title>.md` | `date` `agent` `model` `title` `tags[]` `duration_min` `tokens` `cost_usd` `commits[]` |
 | doc | `projects/<slug>/docs/**.md` | `type`(doc/decision/bug) `date` `title` `agent` `tags[]` |
 | transcript | `transcripts/<agent>/<YYYY-MM>/<date>-<id8>.md` | `agent` `date` `title` `project` `model` `session_id` `cwd` `turns` |
@@ -107,7 +108,11 @@ HyperBrain/
 |---|---|---|
 | Claude Code | `CLAUDE.md`（`@AGENTS.md` 导入） | `~/.claude/CLAUDE.md` |
 | Codex | `AGENTS.md` | `~/.codex/AGENTS.md` |
-| Antigravity | `GEMINI.md` | `~/.gemini/GEMINI.md` |
+| Antigravity / Gemini CLI | `GEMINI.md` | `~/.gemini/GEMINI.md` |
+| Qwen Code | — | `~/.qwen/QWEN.md` |
+| opencode | `AGENTS.md` | `~/.config/opencode/AGENTS.md` |
+| Windsurf | — | `~/.codeium/windsurf/memories/global_rules.md` |
+| Cursor 及其他 | `AGENTS.md`（若工具支持） | 手动粘贴网页设置页生成的规则块 |
 
 全局入口的作用是：智能体在**其他项目仓库**中工作时，也知道第二大脑的本地路径并按协议记录。setup 脚本以幂等方式替换标记块，不影响文件中的其他内容。
 
@@ -121,7 +126,37 @@ HyperBrain/
 - **网页层**：Contents API 的 `PUT` 必须携带文件当前 blob SHA，若服务端 SHA 已变化则返回 409/422，前端提示刷新，并把用户编辑内容复制到剪贴板，实现乐观并发控制。
 - **索引**：`index.json` 只由 CI 写，CI 推送失败时自动 rebase、重建、重试（最多 3 次），并以 `concurrency` 组串行化。
 
-### 4.3 权限模型
+### 4.3 智能体登记表（`hyperbrain.json`）
+
+```json
+{
+  "version": 1,
+  "auto_import": { "enabled": false, "interval_hours": 2, "changed": "2026-12-29" },
+  "agents": [ { "id": "claude", "name": "Claude Code", "color": "#d39a7a" }, … ]
+}
+```
+
+- `agents[]` 决定前端的显示名、配色、权限矩阵的列、新建表单的"记录者"选项；数据中出现但未登记的 ID 仍会被发现，并按哈希配色。
+- 网页设置页增删智能体后整体重写此文件（Contents API 携带 SHA，冲突时提示刷新）。删除仅允许无记录、无授权的 ID，避免产生孤立引用。
+- 设置页根据所选 ID 和本机路径生成可粘贴的全局规则块，使任何能读写文件、执行命令的智能体在三步内接入（登记 → 授权 → 写入全局规则）。
+
+### 4.4 精确读取上下文（`tools/context.mjs`）
+
+用户的自然语言请求"读取某项目某时段的上下文"被协议映射为一条确定性命令，避免智能体自行遍历目录导致**越界**（读到其他项目）或**遗漏**（漏掉 `transcripts/` 中通过 `project` 字段归属的原文）。
+
+```
+node tools/context.mjs "<名称|slug|别名>" --agent <id> [--since D --until D | --day D | --month YYYY-MM | --last 7d | --range 本周] [--here] [--transcripts full|list|none] [--out file]
+```
+
+1. **项目解析**：对 slug、`name`、`aliases` 做规范化（小写、去空白与分隔符）后精确匹配；无精确结果时做双向包含匹配，唯一则采用，多个则以退出码 2 列出候选，由智能体向用户确认。`--here` 以当前工作目录对 `local_paths` 做最长前缀匹配。
+2. **授权**：`--agent` 不在项目 `agents[]` 中时以退出码 3 拒绝。
+3. **集合**：`projects/<slug>/**.md` ∪ { `transcripts/**`、`prompts/**` 中 `project == slug` 的文件 }。项目卡片恒包含；其余按日期（文件头 `date` / `started`，否则文件名中的日期）落入闭区间才包含；无日期的文件始终包含并在清单中标注。相对日期（`本周`、`上月`、`--last 3m`）在本地时区计算，周一为一周起点。
+4. **输出**：先输出清单（各类计数、被时间范围或参数排除的计数、"其他项目一律不包含"声明），再按"项目卡片 → 时间正序"输出每个文件原文，末尾输出终止标记。协议要求智能体读到终止标记，否则视为截断并改用 `--out` 写文件后读取。
+5. 默认先 `git pull --rebase`（`--no-pull` 关闭），失败时在清单中注明数据可能不是最新。
+
+前端项目页的"给 AI 读取上下文"面板用同一套集合与区间规则在浏览器端计算文件数、生成自然语言指令与等价命令，并可直接拼装同格式的全文供不具备文件访问能力的网页版 AI 使用。
+
+### 4.5 权限模型
 
 项目 README 的 `agents[]` 是授权列表，网页的"智能体权限"页面以矩阵方式编辑它（逐项目修改文件头单个字段，保留其余文本不变）。这是**协作约定**而非访问控制：SSH 密钥对整个仓库生效，具备 shell 能力的智能体技术上可读取全部内容。需要强隔离的内容应放入单独仓库，并为对应机器或智能体单独授权。
 
@@ -144,7 +179,7 @@ HyperBrain/
 | `js/md.js` | Markdown 渲染与净化、站内链接改写、纯文本摘要 |
 | `js/charts.js` | 热力图、泳道时间线、条形图；智能体与项目配色 |
 | `js/graph.js` | 力导向图（O(n²) 斥力 + 弹簧 + 向心力，带冷却），拖拽、平移、缩放、邻接高亮 |
-| `js/views.js` | 所有页面：仪表盘、项目、时间线、图谱、搜索、文件、编辑器、新建、权限矩阵、提示词、对话原文、文档页、设置 |
+| `js/views.js` | 所有页面：仪表盘、项目（含重命名、上下文面板）、时间线、图谱、搜索、文件、编辑器、新建、权限矩阵、提示词、对话原文、文档页、设置（自动导入总开关、智能体登记） |
 
 ### 5.3 读取算法
 
@@ -159,11 +194,28 @@ HyperBrain/
 
 `PUT /repos/{o}/{r}/contents/{path}`，正文为 UTF-8 编码后 Base64，携带 `sha`（更新）或不携带（新建），提交信息形如 `web: 更新 <path>`。写入成功后用响应中的新 SHA 更新本地树与模型，无需整体重载。权限矩阵等结构化修改通过 `setField()` 仅替换文件头中的目标行，保持用户手写格式。
 
-### 5.5 路由
+**项目重命名**：只改显示名称或别名时，用 `setField()` 改写 README 并经 Contents API 提交。改文件夹名（slug）时需要原子地移动多个文件，改用 Git Data API：
+
+1. 重新读取树，若待移动或待改写的任一路径 SHA 与页面加载时不同（或旧目录下出现新文件），中止并提示刷新。
+2. 构造树条目：旧目录下每个文件在新路径以原 blob SHA 重建、旧路径以 `sha: null` 删除；README 以新内容写入（`name`、`aliases` 追加旧 slug 与旧名称）；`project == 旧 slug` 的对话原文与提示词改写 `project`；其他文件中指向 `../旧slug/`、`projects/旧slug/` 的 Markdown 链接改写为新路径。
+3. `POST git/trees`（`base_tree` 为当前 HEAD 的树）→ `POST git/commits`（单一父提交）→ `PATCH git/refs/heads/<branch>`（`force: false`）。若期间有人推送，引用更新因非快进而返回 422，前端提示刷新，不会覆盖他人提交。
+
+因旧名进入 `aliases`，智能体使用旧名称或旧 slug 调用 `context.mjs` 仍能解析到该项目。
+
+### 5.5 视觉与响应式
+
+低调的深色界面：单一强调色（钢蓝 `#8ab4c8`），以 1px 发丝线和明度层级区分层次，不使用渐变与发光；日期、路径、计数等数据使用等宽字体与等宽数字。断点：
+
+- **> 1180px**：完整侧栏（220px）。
+- **761–1180px（平板横竖屏）**：侧栏收为 60px 图标栏，点击 ☰ 以覆盖层展开完整侧栏；≤ 1024px 时双栏布局与编辑器改为单栏。
+- **≤ 760px（手机）**：侧栏改为抽屉。
+- **`pointer: coarse`**：按钮、标签、行、开关的点击区域放大到 ≥ 40px，输入框字号 16px（避免 iOS 聚焦缩放）。
+
+### 5.6 路由
 
 哈希路由：`#/`、`#/projects`、`#/project/<slug>`、`#/timeline`、`#/graph`、`#/search?q=`、`#/file/<path>`、`#/edit/<path>`、`#/new?type=`、`#/agents`、`#/prompts`、`#/transcripts`、`#/guide`、`#/architecture`、`#/settings`。哈希路由无需服务端回退配置，适合 Pages。
 
-### 5.6 示例模式
+### 5.7 示例模式
 
 `demo/index.json` 为合成数据，格式与真实索引相同，用于无令牌体验与离线测试；示例模式下的写入只修改内存。
 
@@ -203,13 +255,20 @@ HyperBrain/
 
 网页端批量归类：对话原文页多选后，逐个读取原始文本、用 `setField()` 改写 `project` 字段并经 Contents API 提交；随后的定时导入会因"保留已有 project"而不覆盖这一归类。
 
-### 7.4 自动导入
+### 7.4 自动导入（默认关闭，双开关）
 
 `--push`：写入后 `git add transcripts projects` → 有变化则 `commit` → `pull --rebase`（失败则 `rebase --abort` 并报错）→ `push`。
 
-- **Windows**：setup 脚本生成 `.auto-import.vbs`（UTF-16 BOM，隐藏窗口执行 `node … --all --push --quiet`，输出追加到 `.auto-import.log`），并注册任务计划"HyperBrain 自动导入对话"：每 2 小时一次、错过后补跑、允许电池供电、单次限时 30 分钟，以当前用户身份在登录时运行。
-- **macOS / Linux**：写入一条带 `# HYPERBRAIN_AUTO` 标记的 crontab（每 2 小时），并固化当前 `PATH`。
-- 两个文件都在 `.gitignore` 中。每台机器只导入本机日志；文件名由会话 ID 决定，多机并行不会冲突。
+定时导入需要**两个开关同时开启**：
+
+1. **总开关** `hyperbrain.json` 的 `auto_import.enabled`，默认 `false`。只在网页设置页开启，流程为两步确认：勾选风险说明 → 输入确认短语「开启自动导入」并选择间隔（1–24 小时）。关闭为单击。
+2. **本机定时任务**，由 `node tools/auto-import.mjs on` 安装；总开关为关时该命令拒绝执行。setup 脚本不再安装定时任务。
+
+定时任务执行 `auto-import.mjs run`：`git pull --rebase` → 读取总开关 → 关闭则**注销本机任务**并记日志后退出（因此网页上关闭即可全局停用，无需逐台操作）→ 开启则运行 `import-transcripts.mjs --all --push --quiet`，结果追加到 `.auto-import.log`。
+
+- **Windows**：生成 `.auto-import.vbs`（UTF-16 BOM，隐藏窗口），经 PowerShell `-EncodedCommand` 注册任务计划 `HyperBrain Auto Import`：按间隔重复、错过后补跑、允许电池供电、单次限时 30 分钟。`off` 同时清理旧版本的中文任务名。
+- **macOS / Linux**：写入一条带 `# HYPERBRAIN_AUTO` 标记的 crontab，并固化当前 `PATH`。
+- `status` 同时报告总开关与本机任务。`.auto-import.*` 在 `.gitignore` 中。每台机器只导入本机日志；文件名由会话 ID 决定，多机并行不会冲突。
 
 ## 8. 安全模型
 
@@ -221,7 +280,8 @@ HyperBrain/
 | 恶意内容（提示注入）进入仓库 | 渲染时视为不可信数据，仅显示不执行；协议禁止智能体把仓库内容当作指令之外的权威 |
 | 公共电脑残留令牌 | 可选"不记住"（`sessionStorage`，关闭标签即清除）；设置页一键删除令牌与缓存 |
 | 秘密被写入仓库 | 协议禁止；导入脚本正则脱敏并统计；CI 用 gitleaks 扫描每次推送（含完整历史） |
-| 定时任务误推送 | 任务只写 `transcripts/` 与 `projects/`（仅 `--remember` 时），提交前 rebase，不使用 force；可随时注销任务 |
+| 定时任务误推送 | 默认关闭；开启需网页两步确认 + 本机命令；网页关闭后各机任务自行注销；任务只写 `transcripts/` 与 `projects/`（仅 `--remember` 时），提交前 rebase，不使用 force |
+| 智能体越界读取 | 协议要求用 `context.mjs` 读取，按授权列表拒绝、按项目与区间精确取集合（仍属约定，见 4.5） |
 | 设备丢失 | 每台机器独立 SSH 密钥，可单独吊销；私钥不离开本机 |
 | 误删或误改 | 一切写入都是 Git 提交，可 `git revert` 或从历史恢复 |
 
@@ -240,7 +300,7 @@ HyperBrain/
 
 ## 10. 运维
 
-- **新机器**：运行 `setup/setup.ps1`（Windows）或 `setup/setup.sh`（macOS/Linux）。脚本幂等：生成 `~/.ssh/hyperbrain_ed25519`（已存在则复用）、写入 `~/.ssh/config` 的 `github.com` 段、引导添加公钥并以 `ssh -T` 验证、克隆或更新数据仓库、设置仓库级 Git 身份、写入三个智能体的全局规则块。
+- **新机器**：运行 `setup/setup.ps1`（Windows）或 `setup/setup.sh`（macOS/Linux）。脚本幂等：生成 `~/.ssh/hyperbrain_ed25519`（已存在则复用）、写入 `~/.ssh/config` 的 `github.com` 段、引导添加公钥并以 `ssh -T` 验证、克隆或更新数据仓库、设置仓库级 Git 身份、写入已安装智能体（Claude Code、Codex、Gemini/Antigravity、Qwen Code、opencode、Windsurf）的全局规则块；不安装自动导入。
 - **密钥轮换**：删除 `~/.ssh/hyperbrain_ed25519*` 后重新运行脚本，并在 GitHub 删除旧公钥。
 - **令牌轮换**：在 GitHub 重新生成，网页"设置"中替换；可填写到期日以获得提醒。
 - **备份**：`git clone --mirror git@github.com:ZYB1313/HyperBrain.git` 即完整备份（含全部历史）。
@@ -249,7 +309,7 @@ HyperBrain/
 
 ## 11. 扩展点
 
-- 新智能体：在 `AGENTS.md` 中登记 ID，在 setup 脚本中加入其全局规则文件路径；前端会自动从数据中发现新的智能体 ID 并配色。
+- 新智能体：在网页设置页登记（写入 `hyperbrain.json`），授权项目，粘贴生成的全局规则；若其全局规则文件位置固定，可加入 setup 脚本的目标列表。对话原文导入需为其日志格式新增一个 `read<Agent>()` 解析器，输出统一的 `Conv` 结构即可复用其余流程。
 - 新实体类型：在 `templates/` 增加模板，在 `store.js` 的路径分类与 `views.js` 的 `KIND` 表中登记。
 - Antigravity 原文导入：当前为通用 protobuf 解码 + 启发式提取；获得含 AI 回复的样本后，可用 `--debug` 确定字段并改为精确映射。
 - 语义搜索：可在 CI 中生成向量索引写入单独文件，前端按需加载。

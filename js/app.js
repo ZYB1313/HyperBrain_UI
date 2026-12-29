@@ -32,7 +32,7 @@ const app = {
   async reload(hash) { if (hash) history.replaceState(null, '', hash); await boot(); },
 };
 
-nav.innerHTML = NAV.map((n) => n ? `<a href="${n[0]}" data-route="${n[0]}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="${n[2]}"/></svg><span>${n[1]}</span></a>` : '<hr>').join('');
+nav.innerHTML = NAV.map((n) => n ? `<a href="${n[0]}" data-route="${n[0]}" title="${n[1]}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="${n[2]}"/></svg><span>${n[1]}</span></a>` : '<hr>').join('');
 
 function parseHash() {
   const h = location.hash.replace(/^#/, '') || '/';
@@ -120,7 +120,9 @@ async function boot() {
 onChange(setStatus);
 window.addEventListener('hashchange', render);
 window.addEventListener('beforeunload', (e) => { if (leaveGuard && leaveGuard()) { e.preventDefault(); e.returnValue = ''; } });
-document.getElementById('menu').addEventListener('click', () => document.body.classList.toggle('nav-open'));
+document.getElementById('menu').addEventListener('click', (e) => { e.stopPropagation(); document.body.classList.toggle('nav-open'); });
+// Tap outside the open drawer (on the dimmed area) to close it.
+document.addEventListener('click', (e) => { if (document.body.classList.contains('nav-open') && !e.target.closest('.side')) document.body.classList.remove('nav-open'); });
 
 // Global search box: type and press Enter, or press "/" anywhere to focus it.
 const gs = document.getElementById('gsearch');

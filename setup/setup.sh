@@ -71,6 +71,7 @@ RULES=$(cat <<EOF
 
 - 开始一个项目的工作前：先运行 \`git -C "$DIR" pull --rebase\`，再按 \`$DIR/AGENTS.md\` 里的规则找到当前项目，读取它的 README.md 了解进展。
 - 完成一段有意义的工作后（改了代码或文档、做了决定、解决了问题）：按 \`$DIR/AGENTS.md\` 的规则写会话记录、更新项目进展，然后提交并推送。
+- 用户让你"读取某项目某时段的上下文"时：运行 \`node "$DIR/tools/context.mjs" "<项目名>" --agent <你的ID> --since <开始日期> --until <结束日期>\`，完整读完输出，只用这些内容，不要再去翻别的项目。
 - 用户说"不要记录"时就不记录。绝对不要把密钥、令牌、密码写进第二大脑。
 <!-- HYPERBRAIN:END -->
 EOF
@@ -83,29 +84,14 @@ set_block() {
   { cat "$file.hb"; if [ -s "$file.hb" ]; then printf '\n'; fi; printf '%s\n' "$RULES"; } > "$file" && rm -f "$file.hb"
   say "  已写入 $file"
 }
-for pair in "Claude Code|$HOME/.claude|$HOME/.claude/CLAUDE.md" "Codex|$HOME/.codex|$HOME/.codex/AGENTS.md" "Antigravity|$HOME/.gemini|$HOME/.gemini/GEMINI.md"; do
+for pair in "Claude Code|$HOME/.claude|$HOME/.claude/CLAUDE.md" "Codex|$HOME/.codex|$HOME/.codex/AGENTS.md" "Antigravity / Gemini CLI|$HOME/.gemini|$HOME/.gemini/GEMINI.md" \
+  "Qwen Code|$HOME/.qwen|$HOME/.qwen/QWEN.md" "opencode|$HOME/.config/opencode|$HOME/.config/opencode/AGENTS.md" \
+  "Windsurf|$HOME/.codeium/windsurf|$HOME/.codeium/windsurf/memories/global_rules.md"; do
   IFS='|' read -r name home file <<<"$pair"
   if [ -d "$home" ]; then set_block "$file"; else say "  没有发现 $name，跳过（以后装了再运行一次本脚本即可）。"; fi
 done
 
-printf '\n\033[35m[附加] 自动导入对话原文\033[0m\n'
-AUTO="${HYPERBRAIN_AUTO:-}"
-if [ -z "$AUTO" ]; then
-  a=$(ask "每 2 小时自动把 Claude Code、Codex、Antigravity 的对话原文导入第二大脑并推送到 GitHub？(Y/n) ")
-  case "$a" in n|N|no|否) AUTO=0 ;; *) AUTO=1 ;; esac
-fi
-CRON_TAG="# HYPERBRAIN_AUTO"
-if [ "$AUTO" = 1 ]; then
-  if ! command -v node >/dev/null; then say "没有找到 Node.js（需要 22.5 以上），安装后重新运行本脚本才能开启自动导入。"
-  elif ! command -v crontab >/dev/null; then say "这台电脑没有 crontab，无法开启自动导入。"
-  else
-    LINE="0 */2 * * * export PATH=\"$PATH\"; cd \"$DIR\" && \"$(command -v node)\" tools/import-transcripts.mjs --all --push --quiet >> \"$DIR/.auto-import.log\" 2>&1 $CRON_TAG"
-    { crontab -l 2>/dev/null | grep -v "$CRON_TAG"; printf '%s\n' "$LINE"; } | crontab -
-    say "已开启：每 2 小时自动导入一次。运行记录在 $DIR/.auto-import.log；想关闭就重新运行本脚本并回答 n。"
-  fi
-else
-  if crontab -l 2>/dev/null | grep -q "$CRON_TAG"; then crontab -l | grep -v "$CRON_TAG" | crontab - ; say "已关闭自动导入。"; fi
-fi
+say "自动导入对话原文默认是关闭的。确实需要时，在网页「设置 → 自动导入」里开启（需要二次确认）。"
 
 printf '\n'
 say "==== 全部完成！===="

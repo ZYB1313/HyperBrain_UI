@@ -1,13 +1,16 @@
 // Hand-made SVG charts: activity heatmap and agent swimlane timeline. No chart library needed.
 import { esc } from './md.js';
 
-const AGENT_COLORS = { claude: '#ff8a65', codex: '#3ddc97', antigravity: '#6c9bff', other: '#a7aec2', me: '#f5c451' };
-const AGENT_NAMES = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity', other: '其他', me: '我' };
+// Agent names and colours come from hyperbrain.json (see setAgentRegistry); these are only fallbacks.
+const AGENT_COLORS = { claude: '#d39a7a', codex: '#8db8a2', antigravity: '#8ea6d6', other: '#8b8f98', me: '#c9c3a8' };
+const AGENT_NAMES = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity', other: '其他', me: '我' };
+let registry = new Map();
+export function setAgentRegistry(list) { registry = new Map((list || []).filter((a) => a && a.id).map((a) => [String(a.id).toLowerCase(), a])); }
 
 function hashHue(s) { let h = 0; for (const c of String(s)) h = (h * 31 + c.charCodeAt(0)) >>> 0; return h % 360; }
-export function agentColor(a) { return AGENT_COLORS[a] || `hsl(${hashHue(a)} 70% 65%)`; }
-export function agentName(a) { return AGENT_NAMES[a] || a || '未知'; }
-export function projectColor(slug) { return `hsl(${hashHue(slug + '#')} 75% 62%)`; }
+export function agentColor(a) { const r = registry.get(a); return (r && r.color) || AGENT_COLORS[a] || `hsl(${hashHue(a)} 26% 66%)`; }
+export function agentName(a) { const r = registry.get(a); return (r && r.name) || AGENT_NAMES[a] || a || '未知'; }
+export function projectColor(slug) { return `hsl(${hashHue(slug + '#')} 30% 64%)`; }
 
 const day = (d) => String(d || '').slice(0, 10);
 function addDays(date, n) { const d = new Date(date); d.setDate(d.getDate() + n); return d; }
@@ -40,7 +43,7 @@ export function heatmap(items, { weeks = 53 } = {}) {
       const c = counts.get(key) || 0;
       const level = c === 0 ? 0 : Math.min(4, Math.ceil((c / max) * 4));
       const tip = c ? `${key}：${c} 条 · ` + Object.entries(byAgent.get(key)).map(([a, n]) => `${agentName(a)} ${n}`).join('，') : `${key}：没有记录`;
-      rects += `<rect class="hm l${level}" x="${left + wk * (cell + gap)}" y="${top + dow * (cell + gap)}" width="${cell}" height="${cell}" rx="3" data-day="${key}"><title>${esc(tip)}</title></rect>`;
+      rects += `<rect class="hm l${level}" x="${left + wk * (cell + gap)}" y="${top + dow * (cell + gap)}" width="${cell}" height="${cell}" rx="2" data-day="${key}"><title>${esc(tip)}</title></rect>`;
       if (dow === 0 && d.getMonth() !== lastMonth) {
         lastMonth = d.getMonth();
         months += `<text class="hm-label" x="${left + wk * (cell + gap)}" y="11">${d.getMonth() + 1}月</text>`;
@@ -61,7 +64,7 @@ export function swimlanes(items, agents, { from, to, width = 1000 } = {}) {
   const times = dated.map((i) => new Date(i.date.length <= 10 ? i.date + 'T12:00' : i.date).getTime()).filter((t) => !isNaN(t));
   const t0 = from ? new Date(from).getTime() : Math.min(...times) - 86400000;
   const t1 = to ? new Date(to).getTime() : Math.max(...times, Date.now()) + 86400000;
-  const rows = agents.filter((a) => dated.some((i) => (i.agent || 'other') === a) || ['claude', 'codex', 'antigravity'].includes(a));
+  const rows = agents.filter((a) => dated.some((i) => (i.agent || 'other') === a) || registry.has(a));
   const left = 110, rowH = 46, top = 28;
   const h = top + rows.length * rowH + 10;
   const x = (t) => left + ((t - t0) / (t1 - t0)) * (width - left - 16);
@@ -78,7 +81,7 @@ export function swimlanes(items, agents, { from, to, width = 1000 } = {}) {
   rows.forEach((a, r) => {
     const y = top + r * rowH + rowH / 2;
     lanes += `<line class="tl-lane" x1="${left}" x2="${width - 10}" y1="${y}" y2="${y}"/>
-      <circle cx="14" cy="${y}" r="5" fill="${agentColor(a)}"/><text class="tl-agent" x="26" y="${y + 4}">${esc(agentName(a))}</text>`;
+      <rect x="10" y="${y - 4}" width="8" height="8" rx="1.5" fill="${agentColor(a)}"/><text class="tl-agent" x="26" y="${y + 4}">${esc(agentName(a))}</text>`;
   });
   let dots = '';
   for (const it of dated) {

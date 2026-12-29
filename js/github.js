@@ -67,4 +67,10 @@ export const gh = {
     body: { message, content: utf8ToB64(text), branch: c.branch, ...(sha ? { sha } : {}) },
   }),
   commits: (fullName, n = 15) => request(`/repos/${fullName}/commits?per_page=${n}`),
+  // Git Data API: used to move many files in one atomic commit (renaming a project).
+  ref: (c) => request(`/repos/${c.owner}/${c.repo}/git/ref/heads/${enc(c.branch)}`),
+  commit: (c, sha) => request(`/repos/${c.owner}/${c.repo}/git/commits/${sha}`),
+  createTree: (c, base_tree, tree) => request(`/repos/${c.owner}/${c.repo}/git/trees`, { method: 'POST', body: { base_tree, tree } }),
+  createCommit: (c, message, tree, parent) => request(`/repos/${c.owner}/${c.repo}/git/commits`, { method: 'POST', body: { message, tree, parents: [parent] } }),
+  updateRef: (c, sha) => request(`/repos/${c.owner}/${c.repo}/git/refs/heads/${enc(c.branch)}`, { method: 'PATCH', body: { sha, force: false } }),
 };

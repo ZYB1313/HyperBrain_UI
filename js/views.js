@@ -1,5 +1,5 @@
 // All screens. Each view returns { title, html, mount(el) }.
-import { state, project, saveFile, rawText, setField, section, linksIn, loadFullBody, clearCache } from './store.js';
+import { state, project, saveFile, rawText, setField, section, linksIn, loadFullBody, clearCache, saveHb, renameProject } from './store.js';
 import { renderMarkdown, esc, plain } from './md.js';
 import { heatmap, swimlanes, bars, agentColor, agentName, projectColor } from './charts.js';
 import { forceGraph } from './graph.js';
@@ -16,10 +16,12 @@ const nowStamp = () => { const d = new Date(); const p = (n) => String(n).padSta
 const slugify = (s) => String(s).trim().replace(/[\\/:*?"<>|#%{}^~\[\]`]+/g, '').replace(/\s+/g, '-').slice(0, 60) || 'untitled';
 
 export function toast(msg, kind = 'ok') {
+  let box = document.querySelector('.toasts');
+  if (!box) { box = document.createElement('div'); box.className = 'toasts'; box.setAttribute('role', 'status'); document.body.appendChild(box); }
   const t = document.createElement('div');
   t.className = `toast ${kind}`;
   t.textContent = msg;
-  document.body.appendChild(t);
+  box.appendChild(t);
   setTimeout(() => t.classList.add('show'), 10);
   setTimeout(() => { t.classList.remove('show'); setTimeout(() => t.remove(), 300); }, kind === 'err' ? 7000 : 3000);
 }
@@ -41,7 +43,149 @@ function row(it, { showProject = true } = {}) {
 }
 function projName(slug) { const p = project(slug); return p ? p.name : slug; }
 
-function empty(msg, action = '') { return `<div class="empty"><div class="empty-orb"></div><p>${msg}</p>${action}</div>`; }
+function empty(msg, action = '') { return `<div class="empty"><p>${msg}</p>${action}</div>`; }
+
+// Small modal dialog. Returns { el, close }.
+function modal(title, html, { wide = false } = {}) {
+  const wrap = document.createElement('div');
+  wrap.className = 'modal-wrap';
+  wrap.innerHTML = `<div class="modal ${wide ? 'wide' : ''}" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+    <div class="modal-head"><h2>${esc(title)}</h2><button class="icon-btn close" type="button" aria-label="关闭"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+    <div class="modal-body">${html}</div></div>`;
+  document.body.appendChild(wrap);
+  const close = () => { wrap.remove(); document.removeEventListener('keydown', onKey); };
+  const onKey = (e) => { if (e.key === 'Escape') close(); };
+  document.addEventListener('keydown', onKey);
+  wrap.addEventListener('click', (e) => { if (e.target === wrap) close(); });
+  wrap.querySelector('.close').addEventListener('click', close);
+  setTimeout(() => { const f = wrap.querySelector('input:not([type=checkbox]), select, button.primary'); if (f) f.focus(); }, 30);
+  return { el: wrap, close };
+}
+
+async function copy(text, msg = '已复制') {
+  try { await navigator.clipboard.writeText(text); toast(msg); } catch { toast('复制失败：浏览器不允许访问剪贴板', 'err'); }
+}
+
+// ---------- context for AI agents (mirrors tools/context.mjs in the data repo) ----------
+const ymd = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+function presetRange(key) {
+  const now = new Date(); now.setHours(0, 0, 0, 0);
+  const add = (d, n) => { const x = new Date(d); x.setDate(x.getDate() + n); return x; };
+  const mon = add(now, -((now.getDay() + 6) % 7));
+  const R = {
+    all: ['', ''], today: [now, now], week: [mon, add(mon, 6)], lastweek: [add(mon, -7), add(mon, -1)], last7: [add(now, -6), now],
+    month: [new Date(now.getFullYear(), now.getMonth(), 1), new Date(now.getFullYear(), now.getMonth() + 1, 0)],
+    lastmonth: [new Date(now.getFullYear(), now.getMonth() - 1, 1), new Date(now.getFullYear(), now.getMonth(), 0)],
+  }[key] || ['', ''];
+  return R.map((d) => (d ? ymd(d) : ''));
+}
+const PRESETS = [['all', '全部'], ['today', '今天'], ['last7', '最近 7 天'], ['week', '本周'], ['lastweek', '上周'], ['month', '本月'], ['lastmonth', '上月'], ['custom', '自定义']];
+
+function contextFiles(p, since, until) {
+  const inR = (d) => { const day = (d || '').slice(0, 10); return !day || ((!since || day >= since) && (!until || day <= until)); };
+  const extra = state.model.items.filter((i) => i.kind === 'prompt' && String(i.meta.project || '') === p.slug);
+  const pick = (list) => list.filter((i) => inR(i.date)).sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+  return { readme: p.item ? [p.item] : [], sessions: pick(p.sessions), docs: pick([...p.docs, ...extra]), transcripts: pick(p.transcripts) };
+}
+
+async function contextBundle(p, since, until, agent) {
+  const f = contextFiles(p, since, until);
+  const KINDS = [['readme', '项目卡片'], ['sessions', '会话记录'], ['docs', '文档'], ['transcripts', '对话原文']];
+  const list = KINDS.flatMap(([k, label]) => f[k].map((it) => ({ it, label }))).sort((a, b) => (a.label === '项目卡片' ? -1 : b.label === '项目卡片' ? 1 : (a.it.date || '').localeCompare(b.it.date || '')));
+  const range = since || until ? `${since || '最早'} ～ ${until || '现在'}（含两端）` : '全部时间';
+  let out = `# HyperBrain 上下文：${p.name}（${p.slug}）\n\n- 时间范围：${range}\n- 包含：共 ${list.length} 个文件 = ${KINDS.map(([k, l]) => `${l} ${f[k].length}`).join(' + ')}\n- 其他项目的内容一律不包含${agent ? `\n- 读取者：${agentName(agent)}` : ''}\n\n## 文件清单\n\n`;
+  out += list.map(({ it, label }, i) => `${i + 1}. [${label}] ${it.date ? fmtDate(it.date) + ' · ' : ''}${it.title} — ${it.path}`).join('\n') + '\n';
+  let i = 0;
+  for (const { it, label } of list) {
+    i++;
+    out += `\n====== 文件 ${i}/${list.length} · ${label} · ${it.path} ======\n\n${(await rawText(it.path)).replace(/\s+$/, '')}\n`;
+  }
+  return out + `\n====== 结束：清单里的 ${list.length} 个文件已全部输出 ======\n`;
+}
+
+function contextPanel(p) {
+  return `<section class="card ctx" id="ctx">
+    <div class="section-head"><h2>给 AI 读取上下文</h2><span class="muted small">只含这个项目，时间范围两端都包含</span></div>
+    <div class="filters" id="ctx-presets">${PRESETS.map(([k, l]) => `<button type="button" class="chip ${k === 'all' ? 'on' : ''}" data-k="${k}">${l}</button>`).join('')}</div>
+    <div class="ctx-grid">
+      <label>开始<input type="date" id="ctx-since"></label>
+      <label>结束<input type="date" id="ctx-until"></label>
+      <label>交给哪个智能体<select id="ctx-agent">${p.agents.map((a) => `<option value="${esc(a)}">${esc(agentName(a))}</option>`).join('') || '<option value="">（这个项目还没有授权任何智能体）</option>'}</select></label>
+    </div>
+    <div class="ctx-out">
+      <div class="ctx-line"><span class="lbl">对 AI 说</span><code id="ctx-say"></code><button type="button" class="btn small" data-copy="ctx-say">复制</button></div>
+      <div class="ctx-line"><span class="lbl">AI 会运行</span><code id="ctx-cmd"></code><button type="button" class="btn small" data-copy="ctx-cmd">复制</button></div>
+      <div class="ctx-foot"><span class="muted small" id="ctx-count"></span><button type="button" class="btn" id="ctx-bundle">复制上下文全文</button></div>
+      <p class="muted small">"复制上下文全文"适合网页版 AI（例如在浏览器里用的 ChatGPT、Gemini）：它们不能读你的电脑，直接粘贴给它们即可。</p>
+    </div></section>`;
+}
+
+function mountContext(el, p) {
+  const since = el.querySelector('#ctx-since'), until = el.querySelector('#ctx-until'), agentSel = el.querySelector('#ctx-agent');
+  const say = el.querySelector('#ctx-say'), cmd = el.querySelector('#ctx-cmd'), count = el.querySelector('#ctx-count');
+  const presets = [...el.querySelectorAll('#ctx-presets .chip')];
+  let preset = 'all';
+  const update = () => {
+    const s = since.value, u = until.value;
+    const label = PRESETS.find(([k]) => k === preset)[1];
+    const span = s || u ? `${s || '最早'} 到 ${u || '现在'}` : '';
+    say.textContent = `读取我第二大脑里「${p.name}」项目${span ? `${preset !== 'custom' && preset !== 'all' ? label : ''}（${span}）` : '全部时间'}的上下文`;
+    const a = agentSel.value;
+    cmd.textContent = `node tools/context.mjs "${p.slug}"${a ? ` --agent ${a}` : ''}${s ? ` --since ${s}` : ''}${u ? ` --until ${u}` : ''}`;
+    const f = contextFiles(p, s, u);
+    count.textContent = `会读到 ${f.readme.length + f.sessions.length + f.docs.length + f.transcripts.length} 个文件：项目卡片 ${f.readme.length} · 会话记录 ${f.sessions.length} · 文档 ${f.docs.length} · 对话原文 ${f.transcripts.length}`;
+  };
+  presets.forEach((b) => b.addEventListener('click', () => {
+    preset = b.dataset.k;
+    presets.forEach((x) => x.classList.toggle('on', x === b));
+    if (preset !== 'custom') { const [s, u] = presetRange(preset); since.value = s; until.value = u; } else since.focus();
+    update();
+  }));
+  [since, until].forEach((x) => x.addEventListener('change', () => { preset = 'custom'; presets.forEach((c) => c.classList.toggle('on', c.dataset.k === 'custom')); update(); }));
+  agentSel.addEventListener('change', update);
+  el.querySelectorAll('#ctx [data-copy]').forEach((b) => b.addEventListener('click', () => copy(el.querySelector('#' + b.dataset.copy).textContent)));
+  const bundle = el.querySelector('#ctx-bundle');
+  bundle.addEventListener('click', async () => {
+    bundle.disabled = true; bundle.textContent = '正在整理…';
+    try { await copy(await contextBundle(p, since.value, until.value, agentSel.value), '上下文全文已复制，可以直接粘贴给 AI'); }
+    catch (e) { toast(e.message, 'err'); }
+    bundle.disabled = false; bundle.textContent = '复制上下文全文';
+  });
+  update();
+}
+
+function renameDialog(p, app) {
+  const aliases = (Array.isArray(p.meta.aliases) ? p.meta.aliases : p.meta.aliases ? [p.meta.aliases] : []).join('，');
+  const owned = [...state.tree.keys()].filter((k) => k.startsWith(`projects/${p.slug}/`)).length;
+  const m = modal('重命名项目', `<form class="form" id="rn">
+      <label>显示名称<input id="rn-name" value="${esc(p.name)}" required maxlength="80"></label>
+      <label>别名（用逗号分隔；对 AI 说这些名字也能找到这个项目）<input id="rn-alias" value="${esc(aliases)}" placeholder="例如：第二大脑，hb"></label>
+      <label>文件夹名（小写英文、数字和连字符）<input id="rn-slug" value="${esc(p.slug)}" required pattern="[a-z0-9][a-z0-9\\-]*"></label>
+      <p class="muted small" id="rn-hint">只改名称和别名，只会修改项目卡片。</p>
+      <div class="actions"><button class="btn primary" id="rn-go">保存</button><button class="btn" type="button" id="rn-cancel">取消</button></div></form>`);
+  const f = m.el.querySelector('#rn'), slugIn = m.el.querySelector('#rn-slug'), hint = m.el.querySelector('#rn-hint');
+  const pointing = p.transcripts.length + state.model.items.filter((i) => i.kind === 'prompt' && i.meta.project === p.slug).length;
+  slugIn.addEventListener('input', () => {
+    hint.textContent = slugIn.value.trim() && slugIn.value.trim() !== p.slug
+      ? `改文件夹名会在一次提交里移动 ${owned} 个文件，并把 ${pointing} 段对话原文/提示词改为归属新文件夹。旧文件夹名 ${p.slug} 会自动记为别名，智能体用旧名字也能找到。`
+      : '只改名称和别名，只会修改项目卡片。';
+  });
+  m.el.querySelector('#rn-cancel').addEventListener('click', m.close);
+  f.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const go = m.el.querySelector('#rn-go');
+    go.disabled = true; go.textContent = '保存中…';
+    const newSlug = slugIn.value.trim();
+    try {
+      await renameProject(p.slug, { name: m.el.querySelector('#rn-name').value.trim(), newSlug, aliases: m.el.querySelector('#rn-alias').value.split(/[,，、]/).map((s) => s.trim()).filter(Boolean) });
+      m.close();
+      toast(`已保存${state.mode === 'demo' ? '（示例模式）' : ''}`);
+      if (newSlug !== p.slug && state.mode === 'live') app.reload('#/project/' + encodeURIComponent(newSlug));
+      else if (newSlug !== p.slug) location.hash = '#/project/' + encodeURIComponent(newSlug);
+      else window.dispatchEvent(new HashChangeEvent('hashchange'));
+    } catch (err) { toast(err.message, 'err'); go.disabled = false; go.textContent = '保存'; }
+  });
+}
 
 function projectCard(p) {
   const next = section(p.body, '下一步').split('\n').filter((l) => l.trim().replace(/^[-*]\s*/, '')).slice(0, 2);
@@ -60,9 +204,9 @@ export function welcome() {
   return {
     title: '欢迎',
     html: `<section class="hero">
-      <div class="hero-glow"></div>
-      <h1>HyperBrain <span>第二大脑</span></h1>
-      <p class="lead">把你和 Claude、Codex、Antigravity 一起做过的每个项目、每次对话、每个决定，都放在一个地方看清楚。</p>
+      <p class="eyebrow">HYPERBRAIN · 第二大脑</p>
+      <h1>你和 AI 一起做过的一切，<br>都在这里。</h1>
+      <p class="lead">每个项目、每次对话、每个决定，按时间和项目整理好。任何智能体都能按项目和时段精确读取。</p>
       <form id="connect" class="connect card">
         <label>粘贴你的 GitHub 令牌（fine-grained token）</label>
         <input id="tok" type="password" autocomplete="off" spellcheck="false" placeholder="github_pat_…" required>
@@ -95,7 +239,7 @@ export function dashboard() {
   const tokens = sessions.reduce((a, s) => a + (+s.meta.tokens || 0), 0);
   const cost = sessions.reduce((a, s) => a + (+s.meta.cost_usd || 0), 0);
   const active = projects.filter((p) => p.status === 'active');
-  const agentRows = agents.map((a) => ({ label: agentName(a), value: activity.filter((i) => (i.agent || 'other') === a).length, color: agentColor(a) })).filter((r) => r.value || ['claude', 'codex', 'antigravity'].includes(r.label.toLowerCase()));
+  const agentRows = agents.map((a) => ({ label: agentName(a), value: activity.filter((i) => (i.agent || 'other') === a).length, color: agentColor(a) })).filter((r, i) => r.value || state.hb.agents.some((x) => x.id === agents[i]));
   const recent = items.filter((i) => ['session', 'doc', 'transcript'].includes(i.kind)).slice(0, 10);
   const tiles = [
     ['项目', projects.length, `${active.length} 个进行中`],
@@ -160,24 +304,28 @@ export function projectView(slug) {
   return {
     title: p.name,
     html: `<div class="project-hero card" style="--pc:${projectColor(p.slug)}">
-        <div><div class="crumbs"><a href="#/projects">项目</a> / ${esc(p.slug)}</div>
+        <div><div class="crumbs"><a href="#/projects">项目</a> / ${esc(p.slug)}${(Array.isArray(p.meta.aliases) ? p.meta.aliases : p.meta.aliases ? [p.meta.aliases] : []).length ? ` <span class="muted">· 别名 ${esc([].concat(p.meta.aliases).join('、'))}</span>` : ''}</div>
           <h1>${esc(p.name)} ${statusPill(p.status)}</h1>
           <div class="meta-line">${p.meta.started ? `<span>开始于 ${esc(p.meta.started)}</span>` : ''}<span>${p.sessions.length} 次会话</span><span>${p.docs.length} 篇文档</span><span>${p.transcripts.length} 份对话原文</span></div>
           <div class="chips">${p.agents.map(agentChip).join('')}${tagChips(p.tags)}</div>
           <div class="chips">${p.repos.map((r) => `<a class="chip repo" href="https://github.com/${esc(r)}" target="_blank" rel="noopener noreferrer">⎇ ${esc(r)}</a>`).join('')}</div></div>
         <div class="hero-actions">
-          ${p.exists ? `<a class="btn" href="#/edit/${encodeURI(p.path)}">编辑项目卡片</a>` : ''}
+          ${p.exists ? `<button class="btn" id="rename" type="button">重命名</button><a class="btn" href="#/edit/${encodeURI(p.path)}">编辑项目卡片</a>` : ''}
           <a class="btn primary" href="#/new?type=session&project=${encodeURIComponent(p.slug)}">＋ 会话记录</a>
           <a class="btn" href="#/new?type=doc&project=${encodeURIComponent(p.slug)}">＋ 文档</a></div></div>
+      ${p.exists ? contextPanel(p) : ''}
       <div class="grid-2 wide-left">
         <section class="card prose">${renderMarkdown(body || '_还没有项目说明。_', p.path)}</section>
-        <section class="card"><h2>时间线</h2>
+        <section class="card tl-card"><h2>时间线 <span class="muted small">${all.length} 条</span></h2>
           ${[...months].map(([m, list]) => `<div class="tl-month"><div class="tl-m">${esc(m)}</div>${list.map((it) => `
             <a class="tl-item" href="${fileHref(it.path)}"><span class="tl-bullet" style="background:${agentColor(it.agent || 'other')}"></span>
               <span><span class="kind k-${kindOf(it)}">${KIND[kindOf(it)]}</span> ${esc(it.title)}<br><span class="muted small">${esc(fmtDate(it.date))} · ${esc(agentName(it.agent))}</span></span></a>`).join('')}</div>`).join('') || '<p class="muted">还没有记录。</p>'}
         </section></div>
       ${p.repos.length ? `<section class="card"><div class="section-head"><h2>关联仓库的最近提交</h2><button class="btn" id="load-commits">加载提交记录</button></div><div id="commits" class="rows"></div></section>` : ''}`,
-    mount(el) {
+    mount(el, app) {
+      const rn = el.querySelector('#rename');
+      if (rn) rn.addEventListener('click', () => renameDialog(p, app));
+      if (el.querySelector('#ctx')) mountContext(el, p);
       const btn = el.querySelector('#load-commits');
       if (!btn) return;
       btn.addEventListener('click', async () => {
@@ -246,19 +394,19 @@ export function graphView(params) {
       for (const p of state.model.projects) {
         add({ id: 'file:' + p.path, label: p.name, kind: 'project', color: projectColor(p.slug), r: 16, href: '#/project/' + encodeURIComponent(p.slug) });
         p.agents.forEach((a) => edges.push({ source: 'file:' + p.path, target: 'agent:' + a, kind: 'agent' }));
-        p.repos.forEach((r) => { add({ id: 'repo:' + r, label: r.split('/').pop(), title: r, kind: 'repo', color: '#c7cde0', r: 7, href: 'https://github.com/' + r }); edges.push({ source: 'file:' + p.path, target: 'repo:' + r, kind: 'repo' }); });
-        if (showTags) p.tags.forEach((t) => { add({ id: 'tag:' + t, label: '#' + t, kind: 'tag', color: '#8b93a8', r: 5 }); edges.push({ source: 'file:' + p.path, target: 'tag:' + t, kind: 'tag' }); });
+        p.repos.forEach((r) => { add({ id: 'repo:' + r, label: r.split('/').pop(), title: r, kind: 'repo', color: '#9aa0aa', r: 7, href: 'https://github.com/' + r }); edges.push({ source: 'file:' + p.path, target: 'repo:' + r, kind: 'repo' }); });
+        if (showTags) p.tags.forEach((t) => { add({ id: 'tag:' + t, label: '#' + t, kind: 'tag', color: '#5d626b', r: 4 }); edges.push({ source: 'file:' + p.path, target: 'tag:' + t, kind: 'tag' }); });
       }
       for (const it of state.model.items) {
         if (it.kind === 'project' || it.kind === 'inbox') continue;
         if (it.kind === 'session' && !showSessions) continue;
         if (it.kind === 'transcript' && !showTranscripts) continue;
         const r = it.kind === 'doc' ? 8 : it.kind === 'prompt' ? 7 : 5;
-        add({ id: 'file:' + it.path, label: it.title, kind: it.kind, color: it.kind === 'doc' ? '#f5c451' : it.kind === 'prompt' ? '#d58cff' : agentColor(it.agent || 'other'), r, href: fileHref(it.path), title: `${KIND[kindOf(it)]}：${it.title}` });
+        add({ id: 'file:' + it.path, label: it.title, kind: it.kind, color: it.kind === 'doc' ? '#c9c3a8' : it.kind === 'prompt' ? '#b7a6cf' : agentColor(it.agent || 'other'), r, href: fileHref(it.path), title: `${KIND[kindOf(it)]}：${it.title}` });
         const pr = project(it.project);
         if (pr) edges.push({ source: 'file:' + it.path, target: 'file:' + pr.path, kind: 'belongs' });
         if (it.agent && it.kind !== 'doc') edges.push({ source: 'file:' + it.path, target: 'agent:' + it.agent, kind: 'by' });
-        if (showTags) it.tags.forEach((t) => { add({ id: 'tag:' + t, label: '#' + t, kind: 'tag', color: '#8b93a8', r: 5 }); edges.push({ source: 'file:' + it.path, target: 'tag:' + t, kind: 'tag' }); });
+        if (showTags) it.tags.forEach((t) => { add({ id: 'tag:' + t, label: '#' + t, kind: 'tag', color: '#5d626b', r: 4 }); edges.push({ source: 'file:' + it.path, target: 'tag:' + t, kind: 'tag' }); });
         for (const target of linksIn(it.body, it.path)) edges.push({ source: 'file:' + it.path, target: 'file:' + target, kind: 'link' });
       }
       for (const p of state.model.projects) for (const target of linksIn(p.body, p.path)) edges.push({ source: 'file:' + p.path, target: 'file:' + target, kind: 'link' });
@@ -598,12 +746,94 @@ export function docPage(name, title) {
 }
 
 // ---------- settings ----------
+const AUTO_PHRASE = '开启自动导入';
+
+function autoImportCard() {
+  if (state.mode === 'none') return '';
+  const a = state.hb.auto_import;
+  return `<section class="card form" id="auto">
+    <h2>自动导入对话原文</h2>
+    <div class="state-line"><span class="state-dot ${a.enabled ? 'on' : ''}"></span><b>${a.enabled ? `已开启 · 每 ${esc(a.interval_hours)} 小时` : '已关闭'}</b>
+      <span class="muted small">${a.enabled ? '总开关开着，装了定时任务的电脑会按时导入并上传' : '默认关闭。对话原文只会在你手动运行导入命令时上传'}</span></div>
+    ${a.enabled ? `<p class="muted small">总开关开启后，还要在每台想自动导入的电脑上，进入第二大脑文件夹运行一次下面的命令。</p>
+      <div class="ctx-line"><code id="auto-on">git pull; node tools/auto-import.mjs on</code><button type="button" class="btn small" data-copy="auto-on">复制</button></div>
+      <p class="muted small">关闭后，各电脑上的定时任务会在下一次运行时自动删除自己，不用一台台去关。</p>
+      <div class="actions"><button type="button" class="btn danger" id="auto-off">关闭自动导入</button></div>`
+    : `<div class="actions"><button type="button" class="btn" id="auto-start">手动开启…</button></div>`}
+  </section>`;
+}
+
+function agentsCard() {
+  if (state.mode === 'none') return '';
+  const used = (id) => state.model.items.filter((i) => i.agent === id).length + state.model.projects.filter((p) => p.agents.includes(id)).length;
+  return `<section class="card form" id="reg">
+    <h2>智能体</h2>
+    <p class="muted small">这里登记的智能体会出现在图表、权限表和新建记录里。接入一个新智能体只要三步：在这里登记 → 在「智能体权限」里给它勾选项目 → 把下面的规则放进它的全局规则文件。</p>
+    <div class="reg-list">${state.hb.agents.map((a) => `<div class="reg-row" data-id="${esc(a.id)}">
+      <input type="color" value="${esc(a.color || '#8b8f98')}" aria-label="${esc(a.id)} 的颜色">
+      <code>${esc(a.id)}</code><input class="reg-name" value="${esc(a.name || a.id)}" aria-label="${esc(a.id)} 的显示名称">
+      <button type="button" class="btn small" data-del ${used(a.id) ? `disabled title="已有 ${used(a.id)} 条记录或授权，不能删除"` : ''}>删除</button></div>`).join('')}</div>
+    <div class="reg-row add"><input type="color" id="reg-color" value="#9aa6b2" aria-label="新智能体的颜色"><input id="reg-id" placeholder="ID，例如 cursor" pattern="[a-z0-9][a-z0-9\\-]{0,30}"><input id="reg-name2" placeholder="显示名称，例如 Cursor"><button type="button" class="btn small" id="reg-add">添加</button></div>
+    <div class="actions"><button type="button" class="btn primary" id="reg-save" disabled>保存智能体列表</button></div>
+    <details class="rules"><summary>给新智能体的全局规则（复制到它的规则文件里）</summary>
+      <div class="grid-2 tight"><label>给哪个智能体<select id="rules-agent"></select></label>
+      <label>第二大脑在那台电脑上的文件夹<input id="rules-dir" value="${esc(localStorage.getItem('hb.localDir') || '')}" placeholder="例如 D:\\HyperBrain 或 ~/HyperBrain"></label></div>
+      <pre id="rules-text"></pre><button type="button" class="btn small" data-copy="rules-text">复制规则</button>
+      <p class="muted small">常见位置：Claude Code <code>~/.claude/CLAUDE.md</code>，Codex <code>~/.codex/AGENTS.md</code>，Gemini CLI / Antigravity <code>~/.gemini/GEMINI.md</code>，Qwen Code <code>~/.qwen/QWEN.md</code>，opencode <code>~/.config/opencode/AGENTS.md</code>，Windsurf <code>~/.codeium/windsurf/memories/global_rules.md</code>，Cursor 在 Settings → Rules 里粘贴。配置脚本会自动写入已安装的这些位置。</p>
+    </details>
+  </section>`;
+}
+
+function rulesText(dir, id) {
+  const d = dir || '<第二大脑文件夹>';
+  const s = /\\/.test(d) ? '\\' : '/';
+  return `## HyperBrain 第二大脑
+
+用户的第二大脑在本机文件夹 \`${d}\`，用来记录用户和各个 AI 智能体一起做的所有项目。你的智能体 ID 是 \`${id || '<你的ID>'}\`。
+
+- 开始一个项目的工作前：先运行 \`git -C "${d}" pull --rebase\`，再按 \`${d}${s}AGENTS.md\` 里的规则找到当前项目，读取它的 README.md 了解进展。
+- 用户让你"读取某项目某时段的上下文"时：运行 \`node "${d}${s}tools${s}context.mjs" "<项目名>" --agent ${id || '<你的ID>'} --since <开始日期> --until <结束日期>\`，完整读完输出，只用这些内容。
+- 完成一段有意义的工作后：按 \`${d}${s}AGENTS.md\` 的规则写会话记录、更新项目进展，然后提交并推送。
+- 用户说"不要记录"时就不记录。绝对不要把密钥、令牌、密码写进第二大脑。`;
+}
+
+function enableAutoDialog(app) {
+  const m = modal('开启自动导入', `<div class="steps"><span class="on">1 了解</span><span>2 确认</span></div>
+    <div id="s1"><p>开启后，装了定时任务的电脑会每隔几小时，把这台电脑上 <b>所有</b> Claude Code、Codex、Antigravity 的对话原文导入第二大脑，并自动提交、推送到 GitHub 私有仓库。</p>
+      <ul class="muted"><li>对话里如果有隐私内容，也会一起上传。常见的密钥格式会被替换成 [REDACTED]，但不能保证全部识别。</li>
+      <li>推送后的内容会留在 Git 提交历史里，之后删除文件也能在历史里找到。</li>
+      <li>没有匹配到项目的对话也会导入，记为"未归类"。</li></ul>
+      <label class="check"><input type="checkbox" id="ack"> 我已了解上面的内容</label>
+      <div class="actions"><button class="btn primary" id="next" disabled>下一步</button><button class="btn" type="button" data-close>取消</button></div></div>
+    <div id="s2" hidden><label>多久导入一次<select id="hours">${[1, 2, 4, 6, 12, 24].map((h) => `<option value="${h}" ${h === 2 ? 'selected' : ''}>每 ${h} 小时</option>`).join('')}</select></label>
+      <label>二次确认：请输入「${AUTO_PHRASE}」<input id="phrase" autocomplete="off" spellcheck="false"></label>
+      <div class="actions"><button class="btn danger" id="go" disabled>确认开启</button><button class="btn" type="button" id="back">上一步</button></div></div>`);
+  const $ = (s) => m.el.querySelector(s);
+  m.el.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', m.close));
+  $('#ack').addEventListener('change', () => { $('#next').disabled = !$('#ack').checked; });
+  $('#next').addEventListener('click', () => { $('#s1').hidden = true; $('#s2').hidden = false; m.el.querySelectorAll('.steps span')[1].classList.add('on'); $('#phrase').focus(); });
+  $('#back').addEventListener('click', () => { $('#s2').hidden = true; $('#s1').hidden = false; m.el.querySelectorAll('.steps span')[1].classList.remove('on'); });
+  $('#phrase').addEventListener('input', () => { $('#go').disabled = $('#phrase').value.trim() !== AUTO_PHRASE; });
+  $('#go').addEventListener('click', async () => {
+    if ($('#phrase').value.trim() !== AUTO_PHRASE || !$('#ack').checked) return;
+    $('#go').disabled = true; $('#go').textContent = '保存中…';
+    try {
+      const next = structuredClone(state.hb);
+      next.auto_import = { ...next.auto_import, enabled: true, interval_hours: +$('#hours').value, changed: new Date().toISOString().slice(0, 10) };
+      await saveHb(next, 'web: 开启自动导入对话原文（已二次确认）');
+      m.close(); toast(`总开关已开启${state.mode === 'demo' ? '（示例模式）' : ''}。还要在电脑上运行一次开启命令。`);
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    } catch (e) { toast(e.message, 'err'); $('#go').disabled = false; $('#go').textContent = '确认开启'; }
+  });
+}
+
 export function settings() {
   const cfg = getConfig();
   const has = !!getToken();
   return {
     title: '设置',
     html: `<div class="page-head"><h1>设置</h1></div>
+      <div class="settings">
       <form id="sf" class="card form">
         <h2>数据仓库</h2>
         <div class="grid-3"><label>拥有者<input id="owner" value="${esc(cfg.owner)}" required></label>
@@ -615,11 +845,15 @@ export function settings() {
         <label class="check"><input id="remember" type="checkbox" ${!has || tokenRemembered() ? 'checked' : ''}> 在这台电脑上记住</label>
         <label>令牌到期日（可选，快到期时提醒你）<input id="exp" type="date" value="${esc(cfg.tokenExpires || '')}"></label>
         <div class="actions"><button class="btn primary">保存并重新连接</button>
-          ${has ? '<button type="button" class="btn danger" id="forget">从这台电脑删除令牌</button>' : ''}
-          <button type="button" class="btn" id="clear">清除本地缓存</button>
-          <button type="button" class="btn" id="demo">切换到示例数据</button></div>
+          ${has ? '<button type="button" class="btn danger" id="forget">从这台电脑删除令牌</button>' : ''}</div>
         <p class="muted small">${rate.remaining !== null ? `GitHub API 本小时还剩 ${rate.remaining}/${rate.limit} 次请求。` : ''}</p>
-      </form>`,
+      </form>
+      ${autoImportCard()}
+      ${agentsCard()}
+      <section class="card form"><h2>这个浏览器</h2>
+        <div class="actions"><button type="button" class="btn" id="clear">清除本地缓存</button>
+          <button type="button" class="btn" id="demo">${state.mode === 'demo' ? '重新载入示例数据' : '切换到示例数据'}</button></div></section>
+      </div>`,
     mount(el, app) {
       el.querySelector('#sf').addEventListener('submit', (e) => {
         e.preventDefault();
@@ -634,6 +868,62 @@ export function settings() {
       if (f) f.addEventListener('click', () => { forgetToken(); clearCache(); toast('令牌已删除'); app.reload('#/'); });
       el.querySelector('#clear').addEventListener('click', async () => { await clearCache(); toast('缓存已清除'); });
       el.querySelector('#demo').addEventListener('click', () => { localStorage.setItem('hb.demo', '1'); app.reload('#/'); });
+      el.querySelectorAll('[data-copy]').forEach((b) => b.addEventListener('click', () => copy(el.querySelector('#' + b.dataset.copy).textContent)));
+
+      const start = el.querySelector('#auto-start');
+      if (start) start.addEventListener('click', () => enableAutoDialog(app));
+      const off = el.querySelector('#auto-off');
+      if (off) off.addEventListener('click', async () => {
+        off.disabled = true; off.textContent = '关闭中…';
+        try {
+          const next = structuredClone(state.hb);
+          next.auto_import = { ...next.auto_import, enabled: false, changed: new Date().toISOString().slice(0, 10) };
+          await saveHb(next, 'web: 关闭自动导入对话原文');
+          toast('已关闭自动导入');
+          window.dispatchEvent(new HashChangeEvent('hashchange'));
+        } catch (e) { toast(e.message, 'err'); off.disabled = false; off.textContent = '关闭自动导入'; }
+      });
+
+      const reg = el.querySelector('#reg');
+      if (!reg) return;
+      const save = reg.querySelector('#reg-save');
+      const list = reg.querySelector('.reg-list');
+      const dirty = () => { save.disabled = false; };
+      list.addEventListener('input', dirty);
+      list.addEventListener('click', (e) => { const b = e.target.closest('[data-del]'); if (b && !b.disabled) { b.closest('.reg-row').remove(); dirty(); } });
+      reg.querySelector('#reg-add').addEventListener('click', () => {
+        const id = reg.querySelector('#reg-id').value.trim().toLowerCase();
+        const name = reg.querySelector('#reg-name2').value.trim() || id;
+        if (!/^[a-z0-9][a-z0-9-]{0,30}$/.test(id)) { toast('ID 只能用小写英文、数字和连字符，例如 cursor', 'err'); return; }
+        if (list.querySelector(`[data-id="${CSS.escape(id)}"]`) || ['me', 'other'].includes(id)) { toast('这个 ID 已经存在', 'err'); return; }
+        const row = document.createElement('div');
+        row.className = 'reg-row'; row.dataset.id = id;
+        row.innerHTML = `<input type="color" value="${esc(reg.querySelector('#reg-color').value)}"><code>${esc(id)}</code><input class="reg-name" value="${esc(name)}"><button type="button" class="btn small" data-del>删除</button>`;
+        list.appendChild(row);
+        reg.querySelector('#reg-id').value = ''; reg.querySelector('#reg-name2').value = '';
+        dirty(); rules();
+      });
+      save.addEventListener('click', async () => {
+        save.disabled = true; save.textContent = '保存中…';
+        try {
+          const next = structuredClone(state.hb);
+          next.agents = [...list.querySelectorAll('.reg-row')].map((r) => ({ id: r.dataset.id, name: r.querySelector('.reg-name').value.trim() || r.dataset.id, color: r.querySelector('input[type=color]').value }));
+          await saveHb(next, 'web: 更新智能体列表');
+          toast(`智能体列表已保存${state.mode === 'demo' ? '（示例模式）' : ''}`);
+          window.dispatchEvent(new HashChangeEvent('hashchange'));
+        } catch (e) { toast(e.message, 'err'); save.disabled = false; save.textContent = '保存智能体列表'; }
+      });
+      const dir = reg.querySelector('#rules-dir'), pre = reg.querySelector('#rules-text'), who = reg.querySelector('#rules-agent');
+      const rules = () => {
+        const ids = [...list.querySelectorAll('.reg-row')].map((r) => r.dataset.id);
+        const keep = who.value;
+        who.innerHTML = ids.map((id) => `<option value="${esc(id)}">${esc(id)}</option>`).join('');
+        if (ids.includes(keep)) who.value = keep; else if (ids.length) who.value = ids[ids.length - 1];
+        pre.textContent = rulesText(dir.value.trim(), who.value);
+      };
+      dir.addEventListener('input', () => { localStorage.setItem('hb.localDir', dir.value.trim()); rules(); });
+      who.addEventListener('change', rules);
+      rules();
     },
   };
 }

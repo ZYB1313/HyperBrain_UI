@@ -2,6 +2,19 @@
 // and turns raw files into projects, sessions, documents, transcripts and prompts.
 import { gh, getConfig, GitHubError } from './github.js';
 import { parse } from './frontmatter.js';
+import { setAgentRegistry } from './charts.js';
+
+// hyperbrain.json at the root of the data repo: master switches and the agent registry.
+export const CONFIG_PATH = 'hyperbrain.json';
+export const DEFAULT_HB = {
+  version: 1,
+  auto_import: { enabled: false, interval_hours: 2 },
+  agents: [
+    { id: 'claude', name: 'Claude Code', color: '#d39a7a' },
+    { id: 'codex', name: 'Codex', color: '#8db8a2' },
+    { id: 'antigravity', name: 'Antigravity', color: '#8ea6d6' },
+  ],
+};
 
 const TRACKED = (p) => p.endsWith('.md') && (p.startsWith('projects/') || p.startsWith('prompts/') || p.startsWith('transcripts/') || p === 'inbox.md');
 
@@ -14,7 +27,13 @@ export const state = {
   loadedAt: null,
   model: null,
   error: '',
+  hb: structuredClone(DEFAULT_HB),   // parsed hyperbrain.json
 };
+function useHb(obj) {
+  state.hb = { ...structuredClone(DEFAULT_HB), ...(obj || {}) };
+  if (!Array.isArray(state.hb.agents) || !state.hb.agents.length) state.hb.agents = structuredClone(DEFAULT_HB.agents);
+  state.hb.auto_import = { ...DEFAULT_HB.auto_import, ...(state.hb.auto_import || {}) };
+}
 
 const listeners = new Set();
 export function onChange(fn) { listeners.add(fn); return () => listeners.delete(fn); }
@@ -51,6 +70,7 @@ export async function loadDemo() {
   state.indexGenerated = idx.generated;
   state.loadedAt = new Date();
   state.error = '';
+  useHb(idx.config);
   rebuild();
 }
 
@@ -92,6 +112,15 @@ export async function loadLive(progress = () => {}) {
     } catch {}
   }
 
+  const cfgSha = state.tree.get(CONFIG_PATH);
+  const cachedCfg = known.get('__config__');
+  if (!cfgSha) useHb(null);
+  else if (cachedCfg && cachedCfg.sha === cfgSha) useHb(cachedCfg.data);
+  else {
+    try { const data = JSON.parse(await gh.blob(cfg, cfgSha)); useHb(data); known.set('__config__', { sha: cfgSha, data }); }
+    catch { useHb(null); }
+  }
+
   const want = [...state.tree].filter(([p]) => TRACKED(p));
   const missing = want.filter(([p, sha]) => { const k = known.get(p); return !k || k.sha !== sha; });
   let done = 0;
@@ -107,6 +136,7 @@ export async function loadLive(progress = () => {}) {
   state.files = new Map(want.map(([p]) => [p, known.get(p)]));
   const toCache = Object.fromEntries(state.files);
   if (known.has('__index__')) toCache.__index__ = known.get('__index__');
+  if (known.has('__config__')) toCache.__config__ = known.get('__config__');
   cacheSet(cacheKey(cfg), toCache);
   state.mode = 'live';
   state.loadedAt = new Date();
@@ -147,6 +177,98 @@ export async function saveFile(path, text, message) {
   cacheSet(cacheKey(state.cfg), Object.fromEntries(state.files));
   rebuild();
   return res;
+}
+
+// Save hyperbrain.json (master switches, agent registry).
+export async function saveHb(next, message) {
+  const text = JSON.stringify(next, null, 2) + '\n';
+  if (state.mode === 'live') {
+    try { await gh.put(state.cfg, CONFIG_PATH, text, state.tree.get(CONFIG_PATH), message); }
+    catch (e) {
+      if (e instanceof GitHubError && (e.status === 409 || e.status === 422)) throw new Error('保存失败：设置文件刚被改过，请刷新页面后再试。');
+      if (e instanceof GitHubError && (e.status === 403 || e.status === 404)) throw new Error('保存失败：令牌没有写入权限。');
+      throw e;
+    }
+    const tree = await gh.tree(state.cfg);
+    state.tree = new Map(tree.tree.filter((x) => x.type === 'blob').map((x) => [x.path, x.sha]));
+    const cached = (await cacheGet(cacheKey(state.cfg))) || {};
+    cached.__config__ = { sha: state.tree.get(CONFIG_PATH), data: next };
+    cacheSet(cacheKey(state.cfg), cached);
+  }
+  useHb(next);
+  rebuild();
+}
+
+// Rename a project: its display name, and optionally its folder. Moving the folder rewrites every file
+// under it, every transcript/prompt that points at it and links from other projects, in ONE commit.
+export async function renameProject(slug, { name, newSlug, aliases: wanted }) {
+  const p = state.model.projects.find((x) => x.slug === slug);
+  if (!p || !p.exists) throw new Error('找不到这个项目');
+  newSlug = (newSlug || slug).trim();
+  const moving = newSlug !== slug;
+  if (moving && !/^[a-z0-9][a-z0-9-]*$/.test(newSlug)) throw new Error('文件夹名只能用小写英文、数字和连字符，并且以字母或数字开头');
+  if (moving && [...state.tree.keys()].some((k) => k.startsWith(`projects/${newSlug}/`))) throw new Error(`已经有一个叫 ${newSlug} 的项目文件夹了`);
+
+  let readme = await rawText(p.path);
+  const oldName = p.name;
+  if (name && name !== oldName) {
+    readme = setField(readme, 'name', name);
+    readme = readme.replace(new RegExp(`^#\\s+${oldName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'm'), `# ${name}`);
+  }
+  const current = (Array.isArray(p.meta.aliases) ? p.meta.aliases : p.meta.aliases ? [p.meta.aliases] : []).map(String);
+  const renamed = !!(name && name !== oldName);
+  if (moving || renamed || wanted) {
+    // Old names stay as aliases, so "read the context of <old name>" still finds the project.
+    const aliases = [...new Set([...(wanted || current), ...(moving ? [slug] : []), ...(renamed ? [oldName] : [])].map((a) => String(a).trim()))]
+      .filter((a) => a && a !== (name || oldName) && a !== newSlug);
+    readme = setField(readme, 'aliases', aliases);
+  }
+  if (!moving) return saveFile(p.path, readme, `web: 更新项目 ${slug} 的名称和别名`);
+
+  const prefix = `projects/${slug}/`, nextPrefix = `projects/${newSlug}/`;
+  const linkRe = new RegExp(`(\\]\\((?:(?:\\.\\./)+(?:projects/)?|/?projects/))${slug}/`, 'g');
+  const writes = new Map();   // path -> text
+  const moves = [];           // [from, to]
+  for (const path of state.tree.keys()) if (path.startsWith(prefix)) moves.push([path, nextPrefix + path.slice(prefix.length)]);
+  for (const it of state.model.items) {
+    if (it.path.startsWith(prefix)) continue;
+    const pointsHere = (it.kind === 'transcript' || it.kind === 'prompt') && String(it.meta.project || '') === slug;
+    const links = it.kind !== 'transcript' && linkRe.test(it.body); linkRe.lastIndex = 0;
+    if (!pointsHere && !links) continue;
+    let raw = await rawText(it.path);
+    if (pointsHere) raw = setField(raw, 'project', newSlug);
+    if (links) raw = raw.replace(linkRe, `$1${newSlug}/`);
+    writes.set(it.path, raw);
+  }
+
+  if (state.mode === 'demo') {
+    for (const [from, to] of moves) { const f = state.files.get(from); state.files.delete(from); state.tree.delete(from); if (f) state.files.set(to, from === p.path ? { ...f, ...parse(readme) } : f); state.tree.set(to, 'demo'); }
+    for (const [path, text] of writes) { state.files.set(path, { ...state.files.get(path), ...parse(text) }); }
+    rebuild();
+    return { moved: moves.length, updated: writes.size };
+  }
+
+  // Refuse if anything we are about to touch changed since this page loaded.
+  const cfg = state.cfg;
+  const fresh = new Map((await gh.tree(cfg)).tree.filter((x) => x.type === 'blob').map((x) => [x.path, x.sha]));
+  const touched = [...moves.map(([f]) => f), ...writes.keys()];
+  if (touched.some((k) => fresh.get(k) !== state.tree.get(k)) || [...fresh.keys()].some((k) => k.startsWith(prefix) && !state.tree.has(k))) {
+    throw new Error('这个项目的内容刚被更新过（可能是某个智能体），请点"刷新"后再重命名。');
+  }
+  const entries = [];
+  for (const [from, to] of moves) {
+    entries.push(from === p.path ? { path: to, mode: '100644', type: 'blob', content: readme } : { path: to, mode: '100644', type: 'blob', sha: state.tree.get(from) });
+    entries.push({ path: from, mode: '100644', type: 'blob', sha: null });
+  }
+  for (const [path, text] of writes) entries.push({ path, mode: '100644', type: 'blob', content: text });
+  const head = (await gh.ref(cfg)).object.sha;
+  const base = await gh.commit(cfg, head);
+  const tree = await gh.createTree(cfg, base.tree.sha, entries);
+  const commit = await gh.createCommit(cfg, `web: 项目 ${slug} 重命名为 ${newSlug}${name ? `（${name}）` : ''}`, tree.sha, head);
+  try { await gh.updateRef(cfg, commit.sha); }
+  catch (e) { if (e instanceof GitHubError && e.status === 422) throw new Error('重命名失败：仓库刚被别人推送过，请刷新后再试。'); throw e; }
+  await clearCache();
+  return { moved: moves.length, updated: writes.size };
 }
 
 // Raw text of a file, reassembled from meta + body when we only hold the parsed form.
@@ -292,7 +414,8 @@ function rebuild() {
     p.activityCount = p.sessions.length + p.transcripts.length;
   }
 
-  const agents = new Set(['claude', 'codex', 'antigravity']);
+  setAgentRegistry(state.hb.agents);
+  const agents = new Set(state.hb.agents.map((a) => a.id));
   for (const it of items) if (it.agent) agents.add(it.agent);
   for (const p of projects.values()) p.agents.forEach((a) => agents.add(a));
 

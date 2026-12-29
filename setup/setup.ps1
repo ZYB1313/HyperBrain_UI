@@ -108,6 +108,7 @@ $rules = @"
 
 - 开始一个项目的工作前：先运行 ``git -C "$Dir" pull --rebase``，再按 ``$agentsMd`` 里的规则找到当前项目，读取它的 README.md 了解进展。
 - 完成一段有意义的工作后（改了代码或文档、做了决定、解决了问题）：按 ``$agentsMd`` 的规则写会话记录、更新项目进展，然后提交并推送。
+- 用户让你"读取某项目某时段的上下文"时：运行 ``node "$Dir\tools\context.mjs" "<项目名>" --agent <你的ID> --since <开始日期> --until <结束日期>``，完整读完输出，只用这些内容，不要再去翻别的项目。
 - 用户说"不要记录"时就不记录。绝对不要把密钥、令牌、密码写进第二大脑。
 <!-- HYPERBRAIN:END -->
 "@
@@ -126,50 +127,19 @@ function Set-HyperBrainBlock($file) {
 $targets = @(
   @{ Name = 'Claude Code'; Home = (Join-Path $HOME '.claude'); File = (Join-Path $HOME '.claude\CLAUDE.md') },
   @{ Name = 'Codex'; Home = (Join-Path $HOME '.codex'); File = (Join-Path $HOME '.codex\AGENTS.md') },
-  @{ Name = 'Antigravity'; Home = (Join-Path $HOME '.gemini'); File = (Join-Path $HOME '.gemini\GEMINI.md') }
+  @{ Name = 'Antigravity / Gemini CLI'; Home = (Join-Path $HOME '.gemini'); File = (Join-Path $HOME '.gemini\GEMINI.md') },
+  @{ Name = 'Qwen Code'; Home = (Join-Path $HOME '.qwen'); File = (Join-Path $HOME '.qwen\QWEN.md') },
+  @{ Name = 'opencode'; Home = (Join-Path $HOME '.config\opencode'); File = (Join-Path $HOME '.config\opencode\AGENTS.md') },
+  @{ Name = 'Windsurf'; Home = (Join-Path $HOME '.codeium\windsurf'); File = (Join-Path $HOME '.codeium\windsurf\memories\global_rules.md') }
 )
 foreach ($t in $targets) {
   if (Test-Path $t.Home) { Set-HyperBrainBlock $t.File }
   else { Say "  没有发现 $($t.Name)，跳过（以后装了再运行一次本脚本即可）。" 'DarkGray' }
 }
 
-# 6. 自动导入对话原文（可选）
+# 自动导入对话原文：默认关闭，这个脚本不会开启它。
 Write-Host ''
-Write-Host '[附加] 自动导入对话原文' -ForegroundColor Magenta
-$auto = $env:HYPERBRAIN_AUTO
-if (-not $auto) {
-  $a = Read-Host '每 2 小时自动把 Claude Code、Codex、Antigravity 的对话原文导入第二大脑并推送到 GitHub？(Y/n)'
-  if ($a -match '^(n|no|否)$') { $auto = '0' } else { $auto = '1' }
-}
-$taskName = 'HyperBrain 自动导入对话'
-if ($auto -eq '1') {
-  $node = Get-Command node -ErrorAction SilentlyContinue
-  if (-not $node) {
-    Say '没有找到 Node.js（需要 22.5 以上版本）。请从 https://nodejs.org 安装后重新运行本脚本，自动导入才能开启。' 'Yellow'
-  } else {
-    $vbs = Join-Path $Dir '.auto-import.vbs'
-    $logFile = Join-Path $Dir '.auto-import.log'
-    $script = Join-Path $Dir 'tools\import-transcripts.mjs'
-    $vbsText = @"
-' 由 HyperBrain 配置脚本生成：隐藏窗口运行对话导入，结果写入 .auto-import.log
-Set sh = CreateObject("WScript.Shell")
-q = Chr(34)
-sh.CurrentDirectory = "$Dir"
-sh.Run "cmd /c " & q & q & "$($node.Source)" & q & " " & q & "$script" & q & " --all --push --quiet >> " & q & "$logFile" & q & " 2>&1" & q, 0, True
-"@
-    [IO.File]::WriteAllText($vbs, $vbsText, (New-Object System.Text.UnicodeEncoding($false, $true)))
-    $action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument "`"$vbs`""
-    $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(10) -RepetitionInterval (New-TimeSpan -Hours 2) -RepetitionDuration (New-TimeSpan -Days 3650)
-    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 30)
-    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Description 'HyperBrain：定时导入各 AI 智能体的对话原文并推送到 GitHub' -Force | Out-Null
-    Say "已开启：每 2 小时自动导入一次（任务计划程序里的「$taskName」）。运行记录在 $logFile" 'Green'
-    Say "  想立刻导入一次：Start-ScheduledTask -TaskName '$taskName'"
-    Say "  想关闭：Unregister-ScheduledTask -TaskName '$taskName' -Confirm:`$false"
-  }
-} else {
-  if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false; Say '已关闭自动导入。' }
-  else { Say '没有开启自动导入。以后想开启，重新运行本脚本即可。' 'DarkGray' }
-}
+Say '自动导入对话原文默认是关闭的。确实需要时，在网页「设置 → 自动导入」里开启（需要二次确认）。' 'DarkGray'
 
 Write-Host ''
 Say '==== 全部完成！====' 'Green'
