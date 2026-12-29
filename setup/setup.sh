@@ -72,6 +72,7 @@ RULES=$(cat <<EOF
 - 开始一个项目的工作前：先运行 \`git -C "$DIR" pull --rebase\`，再按 \`$DIR/AGENTS.md\` 里的规则找到当前项目，读取它的 README.md 了解进展。
 - 完成一段有意义的工作后（改了代码或文档、做了决定、解决了问题）：按 \`$DIR/AGENTS.md\` 的规则写会话记录、更新项目进展，然后提交并推送。
 - 用户让你"读取某项目某时段的上下文"时：运行 \`node "$DIR/tools/context.mjs" "<项目名>" --agent <你的ID> --since <开始日期> --until <结束日期>\`，完整读完输出，只用这些内容，不要再去翻别的项目。
+- 用户说"接着干/接手"、"交接给某个 AI"或问"当初为什么……"时：按 \`$DIR/AGENTS.md\` 里对应的流程运行 \`tools/handoff.mjs\` 或 \`tools/why.mjs\`。
 - 用户说"不要记录"时就不记录。绝对不要把密钥、令牌、密码写进第二大脑。
 <!-- HYPERBRAIN:END -->
 EOF

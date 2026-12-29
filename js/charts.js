@@ -106,3 +106,35 @@ export function bars(rows) {
       <span class="bar-track"><span class="bar-fill" style="width:${(r.value / max) * 100}%;background:${r.color}"></span></span>
       <span class="bar-value">${r.value}</span></div>`).join('')}</div>`;
 }
+
+// Stacked columns, e.g. tokens per month split by agent. rows: [{ label, parts: [{ key, value }] }]
+export function stackedColumns(rows, { height = 180, fmt = (v) => v.toLocaleString() } = {}) {
+  if (!rows.length) return '<p class="muted">还没有数据。</p>';
+  const max = Math.max(1, ...rows.map((r) => r.parts.reduce((a, p) => a + p.value, 0)));
+  const w = 760, left = 8, bottom = 22, top = 10;
+  const colW = (w - left) / rows.length;
+  const bw = Math.min(34, colW * 0.6);
+  let bars = '';
+  rows.forEach((r, i) => {
+    let y = height - bottom;
+    const x = left + i * colW + (colW - bw) / 2;
+    const total = r.parts.reduce((a, p) => a + p.value, 0);
+    for (const p of r.parts) {
+      if (!p.value) continue;
+      const h = (p.value / max) * (height - bottom - top);
+      y -= h;
+      bars += `<rect x="${x}" y="${y}" width="${bw}" height="${Math.max(1, h - 1)}" rx="1.5" fill="${agentColor(p.key)}"><title>${esc(`${r.label} · ${agentName(p.key)}：${fmt(p.value)}`)}</title></rect>`;
+    }
+    bars += `<text class="col-label" x="${x + bw / 2}" y="${height - 6}" text-anchor="middle">${esc(r.label)}</text>`;
+    if (total) bars += `<text class="col-value" x="${x + bw / 2}" y="${Math.max(10, y - 4)}" text-anchor="middle">${esc(compact(total))}</text>`;
+  });
+  return `<svg class="columns" viewBox="0 0 ${w} ${height}" role="img" aria-label="按月统计">${bars}</svg>`;
+}
+
+export function compact(n) {
+  n = Number(n) || 0;
+  if (n >= 1e9) return (n / 1e9).toFixed(1).replace(/\.0$/, '') + 'B';
+  if (n >= 1e6) return (n / 1e6).toFixed(1).replace(/\.0$/, '') + 'M';
+  if (n >= 1e3) return (n / 1e3).toFixed(1).replace(/\.0$/, '') + 'K';
+  return String(Math.round(n));
+}

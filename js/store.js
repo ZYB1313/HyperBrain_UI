@@ -179,6 +179,9 @@ export async function saveFile(path, text, message) {
   return res;
 }
 
+// Use a new hyperbrain.json that was already committed some other way (e.g. inside commitFiles).
+export function applyHb(obj) { useHb(obj); rebuild(); }
+
 // Save hyperbrain.json (master switches, agent registry).
 export async function saveHb(next, message) {
   const text = JSON.stringify(next, null, 2) + '\n';
@@ -197,6 +200,76 @@ export async function saveHb(next, message) {
   }
   useHb(next);
   rebuild();
+}
+
+// Write many files in ONE commit with the Git Data API (used by rename, chat import, handoffs).
+// changes: { path, content } writes text, { path, delete: true } removes, { path, from } copies the blob at `from`.
+// expect: { path: sha } — refuse if any of these changed on GitHub since the page loaded.
+// guardPrefix: also refuse if new files appeared under this folder.
+export async function commitFiles(changes, message, { expect = {}, guardPrefix = '' } = {}) {
+  const asFile = (path, text, sha) => {
+    const { meta, body } = parse(text);
+    const isT = path.startsWith('transcripts/');
+    return { sha, meta, body: isT ? body.slice(0, 4000) : body, truncated: isT && body.length > 4000 };
+  };
+  if (state.mode === 'demo') {
+    for (const c of changes) {
+      if (c.delete) { state.files.delete(c.path); state.tree.delete(c.path); continue; }
+      const sha = 'demo-' + Math.random().toString(16).slice(2);
+      if (c.from) { const f = state.files.get(c.from); state.tree.set(c.path, sha); if (f) state.files.set(c.path, f); continue; }
+      state.tree.set(c.path, sha);
+      if (TRACKED(c.path)) state.files.set(c.path, asFile(c.path, c.content, sha));
+    }
+    rebuild();
+    return { demo: true };
+  }
+  const cfg = state.cfg;
+  if (Object.keys(expect).length || guardPrefix) {
+    const fresh = new Map((await gh.tree(cfg)).tree.filter((x) => x.type === 'blob').map((x) => [x.path, x.sha]));
+    const changed = Object.entries(expect).some(([k, sha]) => fresh.get(k) !== sha)
+      || (guardPrefix && [...fresh.keys()].some((k) => k.startsWith(guardPrefix) && !state.tree.has(k)));
+    if (changed) throw new Error('要修改的内容刚被更新过（可能是某个智能体），请点"刷新"后再试。');
+  }
+  const entries = changes.map((c) => c.delete ? { path: c.path, mode: '100644', type: 'blob', sha: null }
+    : c.from ? { path: c.path, mode: '100644', type: 'blob', sha: state.tree.get(c.from) }
+    : { path: c.path, mode: '100644', type: 'blob', content: c.content });
+  const head = (await gh.ref(cfg)).object.sha;
+  const base = await gh.commit(cfg, head);
+  const tree = await gh.createTree(cfg, base.tree.sha, entries);
+  const commit = await gh.createCommit(cfg, message, tree.sha, head);
+  try { await gh.updateRef(cfg, commit.sha); }
+  catch (e) {
+    if (e instanceof GitHubError && e.status === 422) throw new Error('保存失败：仓库刚被别人推送过，请刷新后再试。');
+    if (e instanceof GitHubError && (e.status === 403 || e.status === 404)) throw new Error('保存失败：令牌没有写入权限。');
+    throw e;
+  }
+  const newTree = new Map((await gh.tree(cfg)).tree.filter((x) => x.type === 'blob').map((x) => [x.path, x.sha]));
+  for (const c of changes) {
+    if (c.delete) state.files.delete(c.path);
+    else if (c.from) { const f = state.files.get(c.from); if (f) state.files.set(c.path, { ...f, sha: newTree.get(c.path) }); }
+    else if (TRACKED(c.path)) state.files.set(c.path, asFile(c.path, c.content, newTree.get(c.path)));
+  }
+  state.tree = newTree;
+  const toCache = Object.fromEntries(state.files);
+  const cached = (await cacheGet(cacheKey(cfg))) || {};
+  if (cached.__index__) toCache.__index__ = cached.__index__;
+  if (cached.__config__) toCache.__config__ = cached.__config__;
+  cacheSet(cacheKey(cfg), toCache);
+  rebuild();
+  return { commit: commit.sha };
+}
+
+// Full text of many files (transcripts are only partly kept in memory), cached for this page view.
+const fullCache = new Map();
+export async function fullBodies(items, progress = () => {}) {
+  const need = items.filter((it) => it.truncated && !fullCache.has(it.path + '@' + (state.files.get(it.path) || {}).sha));
+  let done = 0;
+  await pool(need, 6, async (it) => {
+    const sha = (state.files.get(it.path) || {}).sha;
+    fullCache.set(it.path + '@' + sha, await loadFullBody(it.path));
+    done++; progress(done, need.length);
+  });
+  return new Map(items.map((it) => [it.path, it.truncated ? fullCache.get(it.path + '@' + (state.files.get(it.path) || {}).sha) || it.body : it.body]));
 }
 
 // Rename a project: its display name, and optionally its folder. Moving the folder rewrites every file
@@ -241,33 +314,16 @@ export async function renameProject(slug, { name, newSlug, aliases: wanted }) {
     writes.set(it.path, raw);
   }
 
-  if (state.mode === 'demo') {
-    for (const [from, to] of moves) { const f = state.files.get(from); state.files.delete(from); state.tree.delete(from); if (f) state.files.set(to, from === p.path ? { ...f, ...parse(readme) } : f); state.tree.set(to, 'demo'); }
-    for (const [path, text] of writes) { state.files.set(path, { ...state.files.get(path), ...parse(text) }); }
-    rebuild();
-    return { moved: moves.length, updated: writes.size };
-  }
-
-  // Refuse if anything we are about to touch changed since this page loaded.
-  const cfg = state.cfg;
-  const fresh = new Map((await gh.tree(cfg)).tree.filter((x) => x.type === 'blob').map((x) => [x.path, x.sha]));
-  const touched = [...moves.map(([f]) => f), ...writes.keys()];
-  if (touched.some((k) => fresh.get(k) !== state.tree.get(k)) || [...fresh.keys()].some((k) => k.startsWith(prefix) && !state.tree.has(k))) {
-    throw new Error('这个项目的内容刚被更新过（可能是某个智能体），请点"刷新"后再重命名。');
-  }
-  const entries = [];
+  const expect = {};
+  for (const [from] of moves) expect[from] = state.tree.get(from);
+  for (const path of writes.keys()) expect[path] = state.tree.get(path);
+  const changes = [];
   for (const [from, to] of moves) {
-    entries.push(from === p.path ? { path: to, mode: '100644', type: 'blob', content: readme } : { path: to, mode: '100644', type: 'blob', sha: state.tree.get(from) });
-    entries.push({ path: from, mode: '100644', type: 'blob', sha: null });
+    changes.push(from === p.path ? { path: to, content: readme } : { path: to, from });
+    changes.push({ path: from, delete: true });
   }
-  for (const [path, text] of writes) entries.push({ path, mode: '100644', type: 'blob', content: text });
-  const head = (await gh.ref(cfg)).object.sha;
-  const base = await gh.commit(cfg, head);
-  const tree = await gh.createTree(cfg, base.tree.sha, entries);
-  const commit = await gh.createCommit(cfg, `web: 项目 ${slug} 重命名为 ${newSlug}${name ? `（${name}）` : ''}`, tree.sha, head);
-  try { await gh.updateRef(cfg, commit.sha); }
-  catch (e) { if (e instanceof GitHubError && e.status === 422) throw new Error('重命名失败：仓库刚被别人推送过，请刷新后再试。'); throw e; }
-  await clearCache();
+  for (const [path, text] of writes) changes.push({ path, content: text });
+  await commitFiles(changes, `web: 项目 ${slug} 重命名为 ${newSlug}${name ? `（${name}）` : ''}`, { expect, guardPrefix: prefix });
   return { moved: moves.length, updated: writes.size };
 }
 
@@ -360,7 +416,7 @@ function rebuild() {
   const projects = new Map();
   const items = [];
   const ensure = (slug) => {
-    if (!projects.has(slug)) projects.set(slug, { slug, path: `projects/${slug}/README.md`, meta: {}, body: '', name: slug, exists: false, sessions: [], docs: [], transcripts: [] });
+    if (!projects.has(slug)) projects.set(slug, { slug, path: `projects/${slug}/README.md`, meta: {}, body: '', name: slug, exists: false, sessions: [], docs: [], transcripts: [], handoffs: [] });
     return projects.get(slug);
   };
 
@@ -375,6 +431,7 @@ function rebuild() {
       project = parts[1];
       if (parts.length === 3 && name === 'README.md') kind = 'project';
       else if (parts[2] === 'sessions') kind = 'session';
+      else if (parts[2] === 'handoffs') kind = 'handoff';
       else kind = 'doc';
     } else if (parts[0] === 'transcripts') { kind = 'transcript'; project = meta.project || ''; }
     else if (parts[0] === 'prompts') kind = 'prompt';
@@ -385,7 +442,7 @@ function rebuild() {
       meta, body: f.body || '', truncated: !!f.truncated,
       title: titleFrom(meta, f.body, name),
       date: String(meta.date || meta.started || dateFromName(name) || ''),
-      agent: String(meta.agent || (kind === 'session' ? agentFromName(name) : '') || '').toLowerCase(),
+      agent: String(meta.agent || meta.from || (kind === 'session' || kind === 'handoff' ? agentFromName(name) : '') || '').toLowerCase(),
       subtype: String(meta.type || kind),
       tags: asList(meta.tags).map(String),
     };
@@ -398,18 +455,19 @@ function rebuild() {
       const p = ensure(project);
       if (kind === 'session') p.sessions.push(item);
       else if (kind === 'transcript') p.transcripts.push(item);
+      else if (kind === 'handoff') p.handoffs.push(item);
       else p.docs.push(item);
     }
   }
 
   const byDate = (a, b) => (b.date || '').localeCompare(a.date || '');
   for (const p of projects.values()) {
-    p.sessions.sort(byDate); p.docs.sort(byDate); p.transcripts.sort(byDate);
+    p.sessions.sort(byDate); p.docs.sort(byDate); p.transcripts.sort(byDate); p.handoffs.sort(byDate);
     p.status = String(p.meta.status || 'active');
     p.agents = asList(p.meta.agents).map((a) => String(a).toLowerCase());
     p.repos = asList(p.meta.repos).map(String);
     p.tags = asList(p.meta.tags).map(String);
-    const dates = [...p.sessions, ...p.docs, ...p.transcripts].map((x) => x.date).filter(Boolean).sort();
+    const dates = [...p.sessions, ...p.docs, ...p.transcripts, ...p.handoffs].map((x) => x.date).filter(Boolean).sort();
     p.lastActivity = dates[dates.length - 1] || String(p.meta.started || '');
     p.activityCount = p.sessions.length + p.transcripts.length;
   }

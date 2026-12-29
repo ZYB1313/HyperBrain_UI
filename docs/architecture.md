@@ -58,6 +58,7 @@ HyperBrain/
 ├─ README.md
 ├─ hyperbrain.json           总开关与智能体登记表（网页设置页编辑）
 ├─ inbox.md                  收件箱（追加式）
+├─ showcase/<name>.html      网页生成的作品集页面（发布前的私有副本）
 ├─ index.json                CI 生成的聚合索引（勿手改）
 ├─ projects/<slug>/
 │  ├─ README.md              项目实体（type: project）
@@ -78,9 +79,10 @@ HyperBrain/
 | 实体 | 路径 | 关键字段 |
 |---|---|---|
 | project | `projects/<slug>/README.md` | `name` `aliases[]` `status`(active/paused/done/idea/archived) `started` `repos[]` `agents[]` `tags[]` `local_paths[]` |
-| session | `projects/<slug>/sessions/YYYY-MM-DD-HHMM-<agent>-<title>.md` | `date` `agent` `model` `title` `tags[]` `duration_min` `tokens` `cost_usd` `commits[]` |
+| handoff | `projects/<slug>/handoffs/YYYY-MM-DD-HHMM-<from>-<title>.md` | `date` `from` `to`(空=任何) `status`(open/taken/done) `title` `taken_by` `taken_at` |
+| session | `projects/<slug>/sessions/YYYY-MM-DD-HHMM-<agent>-<title>.md` | `date` `agent` `model` `title` `tags[]` `duration_min` `tokens` `cost_usd` `rating`(1–5) `commits[]` |
 | doc | `projects/<slug>/docs/**.md` | `type`(doc/decision/bug) `date` `title` `agent` `tags[]` |
-| transcript | `transcripts/<agent>/<YYYY-MM>/<date>-<id8>.md` | `agent` `date` `title` `project` `model` `session_id` `cwd` `turns` |
+| transcript | `transcripts/<agent>/<YYYY-MM>/<date>-<id8>-<id4>.md` | `agent` `source` `date` `title` `project` `model` `session_id` `cwd` `turns` `actions` `tokens` `tokens_in` `tokens_out` `tokens_cache` `redactions` |
 | prompt | `prompts/*.md` | `title` `rating`(1–5) `agents[]` `tags[]` |
 | inbox | `inbox.md` | — |
 
@@ -156,7 +158,27 @@ node tools/context.mjs "<名称|slug|别名>" --agent <id> [--since D --until D 
 
 前端项目页的"给 AI 读取上下文"面板用同一套集合与区间规则在浏览器端计算文件数、生成自然语言指令与等价命令，并可直接拼装同格式的全文供不具备文件访问能力的网页版 AI 使用。
 
-### 4.5 权限模型
+### 4.5 交接单（`tools/handoff.mjs`）
+
+接力的单位是一张结构化的交接单（模板 `templates/handoff.md`），七个固定小节保证"零上下文可接手"：目标、已完成、进行中/阻塞、编号的下一步、关键文件、注意事项、验证方法。
+
+- `new`：按模板生成文件并填入 `date/from/to/title`，智能体补全各节后 `push`（`add` → `commit` → `pull --rebase` → `push`）。
+- `take`：选择最新一张 `status: open` 且 `to` 为空、`any` 或等于自己的交接单；输出交接单全文 + 项目卡片 + 交接之后新增的会话与文档 + 终止标记，然后原地改写 `status: taken`、`taken_by`、`taken_at` 并推送。交给别人的单不会被拿走（退出码 4，列出候选）。
+- `done`：把自己接手的单改为 `done`。`list --all` 汇总全部未完成交接单。
+- 状态字段只由工具改写；网页可手写交接单、复制接手指令、标记完成（Contents API 单文件写入）。`context.mjs` 把交接单作为独立类别纳入上下文集合。
+
+### 4.6 "为什么"证据检索（`tools/why.mjs`）
+
+把"为什么"问题变成**可引用的检索**，再由智能体基于证据作答，避免凭空推断：
+
+1. 范围：单项目（名称/别名/`--here`，校验授权）或 `--all`（仅限该智能体被授权的项目）。
+2. 切分：每个文件按空行切段，段落继承其上方最近的标题（对话原文中即"我 / AI · 时间"）。
+3. 排序：BM25（分词见 5.6 的 text.js），乘以权重：决策记录 ×1.8、标题含"决定/原因/取舍" ×1.6、正文含因果词（因为、所以、而不是、权衡、because…）×1.3、用户发言 ×0.8；同一文件最多取 3 段。
+4. 输出：带编号的段落、类型、日期、作者、`路径 › 小节`，以及作答约束（逐条标 [n]；无证据时明确说明）。
+
+网页"为什么"页使用同一算法，并按需拉取范围内对话原文的完整正文（索引中只有前 4000 字）。
+
+### 4.7 权限模型
 
 项目 README 的 `agents[]` 是授权列表，网页的"智能体权限"页面以矩阵方式编辑它（逐项目修改文件头单个字段，保留其余文本不变）。这是**协作约定**而非访问控制：SSH 密钥对整个仓库生效，具备 shell 能力的智能体技术上可读取全部内容。需要强隔离的内容应放入单独仓库，并为对应机器或智能体单独授权。
 
@@ -211,11 +233,27 @@ node tools/context.mjs "<名称|slug|别名>" --agent <id> [--since D --until D 
 - **≤ 760px（手机）**：侧栏改为抽屉。
 - **`pointer: coarse`**：按钮、标签、行、开关的点击区域放大到 ≥ 40px，输入框字号 16px（避免 iOS 聚焦缩放）。
 
-### 5.6 路由
+### 5.6 新增页面与模块
 
-哈希路由：`#/`、`#/projects`、`#/project/<slug>`、`#/timeline`、`#/graph`、`#/search?q=`、`#/file/<path>`、`#/edit/<path>`、`#/new?type=`、`#/agents`、`#/prompts`、`#/transcripts`、`#/guide`、`#/architecture`、`#/settings`。哈希路由无需服务端回退配置，适合 Pages。
+| 模块 / 页面 | 说明 |
+|---|---|
+| `js/text.js`（同 `tools/text.mjs`） | 无模型的文本匹配：拉丁词 + 中文二元组分词；约 26 组开发常用同义词（中英混合），命中时额外产生 `~组号` 词项；BM25 检索；TF-IDF 余弦相似度；段落切分；因果词正则；结果高亮 |
+| 搜索 · 按意思找 | 全量文档的 BM25（标题加权、同义词组降权 0.6），片段取文档内与查询最相关的段落；"精确关键词"保留原有的全部词必须出现的模式 |
+| 文件页 · 相似内容 | 同一索引上的 TF-IDF 余弦，阈值 0.08，取前 6 |
+| `#/why` | 见 4.6 |
+| `#/insights` · 成本与效率 | `insights.usage()`：按项目、智能体、模型、月份、"智能体 × 任务类型"聚合 token / 费用 / 时长 / 轮数 / 操作数 / 评分；任务类型由标题、标签和首句的正则推断 |
+| `#/insights?tab=radar` · 风险雷达 | `insights.radar()` 规则：活跃项目 ≥21 天无记录（≥42 天为高）；"下一步"≥14 天未推进；缺"下一步"、无授权智能体、无 `local_paths`；交接单 open ≥2 天、taken ≥7 天；bug 文档与会话"问题与解决"条目按 TF-IDF 相似度 ≥0.32 聚类（≥2 次提醒，≥4 次为高，最多 5 组）；未归类原文；本月 token > 前三个月均值 2 倍 |
+| `#/replay/<slug>` | 事件（会话、文档、原文、交接单）按时间排序，阶梯累计曲线 + 按智能体着色的事件点；滑块 / 播放 / 方向键逐条前进；已连接时通过 `GET commits?path=README.md` 与 `contents?ref=<sha>` 取得项目卡片历史版本，按时间对齐显示当时的"当前进展 / 下一步" |
+| `#/import` · `js/chatimport.js` | ChatGPT 导出（沿 `current_node → parent` 取最终分支，跳过 system / 隐藏消息 / 自定义指令；`code`、工具消息记为操作；`thoughts` 记为思考）、Claude.ai 导出（`chat_messages[].content[]`，含 tool_use / thinking / 附件名）、粘贴文本（说话人标记，代码块内不识别）；输出与本地导入相同的 Markdown 与文件名规则，浏览器端脱敏；所有文件与必要时的 `hyperbrain.json` 智能体登记在**一次** Git Data API 提交中写入 |
+| `#/showcase` · `js/showcase.js` | 生成单文件 HTML（内联样式、CSP `default-src 'none'`、无脚本、随系统深浅色）。脱敏规则：邮箱、Windows/Unix 绝对路径、IPv4、常见密钥前缀、`[REDACTED]`、数据仓库与未勾选为公开的仓库名、用户自定义词；对话原文不参与生成。预览在 Shadow DOM 中渲染以隔离样式 |
 
-### 5.7 示例模式
+**批量写入**：`store.commitFiles(changes, message, { expect, guardPrefix })` 统一封装 Git Data API（树 → 提交 → 非强制更新引用），支持写入、删除、按原 blob 复制；可选在提交前校验指定路径 SHA 未变、目录下无新文件。项目重命名、对话导入、作品集保存都走这一路径。
+
+### 5.7 路由
+
+哈希路由：`#/`、`#/projects`、`#/project/<slug>`、`#/replay/<slug>`、`#/why?q=`、`#/insights?tab=`、`#/import`、`#/showcase?project=`、`#/timeline`、`#/graph`、`#/search?q=`、`#/file/<path>`、`#/edit/<path>`、`#/new?type=`、`#/agents`、`#/prompts`、`#/transcripts`、`#/guide`、`#/architecture`、`#/settings`。哈希路由无需服务端回退配置，适合 Pages。
+
+### 5.8 示例模式
 
 `demo/index.json` 为合成数据，格式与真实索引相同，用于无令牌体验与离线测试；示例模式下的写入只修改内存。
 
@@ -255,6 +293,8 @@ node tools/context.mjs "<名称|slug|别名>" --agent <id> [--since D --until D 
 
 网页端批量归类：对话原文页多选后，逐个读取原始文本、用 `setField()` 改写 `project` 字段并经 Contents API 提交；随后的定时导入会因"保留已有 project"而不覆盖这一归类。
 
+**Token 统计**：Claude Code 取每条 assistant 消息的 `message.usage`（同一消息 ID 的多行流式记录只计一次）：`tokens_in = input + cache_creation + cache_read`，`tokens_cache = cache_read`，`tokens_out = output`；Codex 取最后一条 `event_msg/token_count` 的 `total_token_usage`。写入文件头供洞察页聚合。
+
 ### 7.4 自动导入（默认关闭，双开关）
 
 `--push`：写入后 `git add transcripts projects` → 有变化则 `commit` → `pull --rebase`（失败则 `rebase --abort` 并报错）→ `push`。
@@ -281,7 +321,7 @@ node tools/context.mjs "<名称|slug|别名>" --agent <id> [--since D --until D 
 | 公共电脑残留令牌 | 可选"不记住"（`sessionStorage`，关闭标签即清除）；设置页一键删除令牌与缓存 |
 | 秘密被写入仓库 | 协议禁止；导入脚本正则脱敏并统计；CI 用 gitleaks 扫描每次推送（含完整历史） |
 | 定时任务误推送 | 默认关闭；开启需网页两步确认 + 本机命令；网页关闭后各机任务自行注销；任务只写 `transcripts/` 与 `projects/`（仅 `--remember` 时），提交前 rebase，不使用 force |
-| 智能体越界读取 | 协议要求用 `context.mjs` 读取，按授权列表拒绝、按项目与区间精确取集合（仍属约定，见 4.5） |
+| 智能体越界读取 | 协议要求用 `context.mjs` 读取，按授权列表拒绝、按项目与区间精确取集合（仍属约定，见 4.7） |
 | 设备丢失 | 每台机器独立 SSH 密钥，可单独吊销；私钥不离开本机 |
 | 误删或误改 | 一切写入都是 Git 提交，可 `git revert` 或从历史恢复 |
 
@@ -306,6 +346,8 @@ node tools/context.mjs "<名称|slug|别名>" --agent <id> [--since D --until D 
 - **备份**：`git clone --mirror git@github.com:ZYB1313/HyperBrain.git` 即完整备份（含全部历史）。
 - **重建索引**：在 Actions 页面手动运行 Build index（`workflow_dispatch`），或本地 `node tools/build-index.mjs`。
 - **更新前端**：修改 `HyperBrain_UI` 并推送，Pages 通常在一分钟内生效；前端与数据格式之间的唯一契约是本文第 3 节。
+
+**作品集发布**（`tools/showcase.mjs`）：从私有仓库读取 `showcase/<name>.html`，发布前再次扫描邮箱、本地路径、密钥、数据仓库名与 `<script>`，命中即拒绝；终端要求输入"公开"确认；随后浅克隆公开的 UI 仓库、写入 `showcase/<name>.html`、提交推送，最后删除临时目录。`unpublish` 删除该文件（历史中仍可见）。
 
 ## 11. 扩展点
 

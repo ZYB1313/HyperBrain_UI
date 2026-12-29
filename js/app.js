@@ -9,9 +9,14 @@ const NAV = [
   ['#/timeline', '时间线', 'M3 6h18M3 12h18M3 18h18M7 4v4M15 10v4M10 16v4'],
   ['#/graph', '知识图谱', 'M5 6a2 2 0 1 0 0 .1M19 6a2 2 0 1 0 0 .1M12 18a2 2 0 1 0 0 .1M6.5 7.5l4.5 9M17.5 7.5l-4.5 9M7 6h10'],
   ['#/search', '搜索', 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zm9 16l-4.3-4.3'],
+  ['#/why', '为什么', 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6M12 17h.01'],
+  ['#/insights', '洞察', 'M4 20V10M10 20V4M16 20v-7M22 20H2'],
+  null,
   ['#/transcripts', '对话原文', 'M4 5h16v10H8l-4 4V5z'],
+  ['#/import', '导入对话', 'M12 3v12M7 10l5 5 5-5M4 17v3h16v-3'],
   ['#/prompts', '提示词库', 'M12 3l2.6 5.6 6.1.7-4.5 4.2 1.2 6L12 16.5 6.6 19.5l1.2-6L3.3 9.3l6.1-.7L12 3z'],
   ['#/file/inbox.md', '收件箱', 'M3 13l3-8h12l3 8v6H3v-6zm0 0h5l1 3h6l1-3h5'],
+  ['#/showcase', '作品集', 'M4 4h16v16H4zM4 15l5-5 4 4 3-3 4 4M15 8h.01'],
   ['#/agents', '智能体权限', 'M12 3l8 4v5c0 5-3.5 8.5-8 9-4.5-.5-8-4-8-9V7l8-4z'],
   ['#/new', '新建', 'M12 5v14M5 12h14'],
   null,
@@ -59,6 +64,11 @@ function pick({ segs, rest, params }) {
     case 'agents': return V.agentsView();
     case 'prompts': return V.prompts();
     case 'transcripts': return V.transcripts(params);
+    case 'import': return V.importView();
+    case 'insights': return V.insightsView(params);
+    case 'why': return V.whyView(params);
+    case 'replay': return V.replayView(rest);
+    case 'showcase': return V.showcaseView(params);
     default: return { title: '找不到', html: '<div class="empty"><p>这个页面不存在。</p><a class="btn" href="#/">回到仪表盘</a></div>' };
   }
 }
@@ -77,7 +87,7 @@ function render() {
   const base = '#/' + (route.segs[0] || '');
   for (const a of nav.querySelectorAll('a')) {
     const r = a.dataset.route;
-    a.classList.toggle('on', r === base || (r === '#/projects' && base === '#/project') || (r === '#/file/inbox.md' && location.hash.startsWith('#/file/inbox.md')));
+    a.classList.toggle('on', r === base || (r === '#/projects' && (base === '#/project' || base === '#/replay')) || (r === '#/file/inbox.md' && location.hash.startsWith('#/file/inbox.md')));
   }
   document.body.classList.remove('nav-open');
   if (v.mount) Promise.resolve(v.mount(view, app)).catch((e) => V.toast(e.message, 'err'));

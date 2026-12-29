@@ -1,12 +1,15 @@
 // All screens. Each view returns { title, html, mount(el) }.
-import { state, project, saveFile, rawText, setField, section, linksIn, loadFullBody, clearCache, saveHb, renameProject } from './store.js';
+import { state, project, saveFile, rawText, setField, section, linksIn, loadFullBody, clearCache, saveHb, renameProject, commitFiles, fullBodies, applyHb } from './store.js';
 import { renderMarkdown, esc, plain } from './md.js';
 import { heatmap, swimlanes, bars, agentColor, agentName, projectColor } from './charts.js';
 import { forceGraph } from './graph.js';
+import { radar } from './insights.js';
+import { Index, paragraphs, REASON_RE, highlight } from './text.js';
 import { gh, getConfig, saveConfig, getToken, setToken, forgetToken, tokenRemembered, rate } from './github.js';
 
 // ---------- helpers ----------
-const KIND = { project: '项目', session: '会话', doc: '文档', decision: '决策', bug: '问题', transcript: '对话原文', prompt: '提示词', inbox: '收件箱' };
+const KIND = { project: '项目', session: '会话', doc: '文档', decision: '决策', bug: '问题', transcript: '对话原文', prompt: '提示词', inbox: '收件箱', handoff: '交接单' };
+const HSTATUS = { open: '待接手', taken: '接手中', done: '已完成' };
 const STATUS = { active: '进行中', paused: '暂停', done: '已完成', idea: '想法', archived: '已归档' };
 const fileHref = (p) => '#/file/' + encodeURI(p);
 const kindOf = (it) => (it.kind === 'doc' && KIND[it.subtype] ? it.subtype : it.kind);
@@ -85,12 +88,12 @@ function contextFiles(p, since, until) {
   const inR = (d) => { const day = (d || '').slice(0, 10); return !day || ((!since || day >= since) && (!until || day <= until)); };
   const extra = state.model.items.filter((i) => i.kind === 'prompt' && String(i.meta.project || '') === p.slug);
   const pick = (list) => list.filter((i) => inR(i.date)).sort((a, b) => (a.date || '').localeCompare(b.date || ''));
-  return { readme: p.item ? [p.item] : [], sessions: pick(p.sessions), docs: pick([...p.docs, ...extra]), transcripts: pick(p.transcripts) };
+  return { readme: p.item ? [p.item] : [], sessions: pick(p.sessions), handoffs: pick(p.handoffs), docs: pick([...p.docs, ...extra]), transcripts: pick(p.transcripts) };
 }
 
 async function contextBundle(p, since, until, agent) {
   const f = contextFiles(p, since, until);
-  const KINDS = [['readme', '项目卡片'], ['sessions', '会话记录'], ['docs', '文档'], ['transcripts', '对话原文']];
+  const KINDS = [['readme', '项目卡片'], ['sessions', '会话记录'], ['handoffs', '交接单'], ['docs', '文档'], ['transcripts', '对话原文']];
   const list = KINDS.flatMap(([k, label]) => f[k].map((it) => ({ it, label }))).sort((a, b) => (a.label === '项目卡片' ? -1 : b.label === '项目卡片' ? 1 : (a.it.date || '').localeCompare(b.it.date || '')));
   const range = since || until ? `${since || '最早'} ～ ${until || '现在'}（含两端）` : '全部时间';
   let out = `# HyperBrain 上下文：${p.name}（${p.slug}）\n\n- 时间范围：${range}\n- 包含：共 ${list.length} 个文件 = ${KINDS.map(([k, l]) => `${l} ${f[k].length}`).join(' + ')}\n- 其他项目的内容一律不包含${agent ? `\n- 读取者：${agentName(agent)}` : ''}\n\n## 文件清单\n\n`;
@@ -133,7 +136,7 @@ function mountContext(el, p) {
     const a = agentSel.value;
     cmd.textContent = `node tools/context.mjs "${p.slug}"${a ? ` --agent ${a}` : ''}${s ? ` --since ${s}` : ''}${u ? ` --until ${u}` : ''}`;
     const f = contextFiles(p, s, u);
-    count.textContent = `会读到 ${f.readme.length + f.sessions.length + f.docs.length + f.transcripts.length} 个文件：项目卡片 ${f.readme.length} · 会话记录 ${f.sessions.length} · 文档 ${f.docs.length} · 对话原文 ${f.transcripts.length}`;
+    count.textContent = `会读到 ${f.readme.length + f.sessions.length + f.handoffs.length + f.docs.length + f.transcripts.length} 个文件：项目卡片 ${f.readme.length} · 会话记录 ${f.sessions.length} · 交接单 ${f.handoffs.length} · 文档 ${f.docs.length} · 对话原文 ${f.transcripts.length}`;
   };
   presets.forEach((b) => b.addEventListener('click', () => {
     preset = b.dataset.k;
@@ -152,6 +155,41 @@ function mountContext(el, p) {
     bundle.disabled = false; bundle.textContent = '复制上下文全文';
   });
   update();
+}
+
+function handoffPanel(p) {
+  const live = p.handoffs.filter((h) => (h.meta.status || 'open') !== 'done');
+  if (!live.length) return '';
+  return `<section class="card relay" id="relay"><div class="section-head"><h2>接力棒 <span class="muted small">${live.length} 张没完成的交接单</span></h2><a href="#/new?type=handoff&project=${encodeURIComponent(p.slug)}">＋ 写交接单</a></div>
+    ${live.map((h) => {
+      const st = String(h.meta.status || 'open');
+      const to = String(h.meta.to || '');
+      const steps = section(h.body, '接下来具体要做').split('\n').map((l) => l.replace(/^\s*(\d+[.、)]|[-*])\s*/, '').trim()).filter(Boolean).slice(0, 3);
+      return `<div class="relay-item">
+        <div class="relay-head"><span class="pill hs-${esc(st)}">${HSTATUS[st] || esc(st)}</span>
+          <a href="${fileHref(h.path)}"><b>${esc(h.title)}</b></a>
+          <span class="muted small">${esc(agentName(h.agent))} → ${to ? esc(agentName(to)) : '任何智能体'}${st === 'taken' ? ` · ${esc(agentName(String(h.meta.taken_by || '')))} 接手于 ${esc(fmtDate(h.meta.taken_at))}` : ''} · ${esc(fmtDate(h.date))}</span></div>
+        ${steps.length ? `<ol class="relay-steps">${steps.map((s) => `<li>${esc(plain(s, 90))}</li>`).join('')}</ol>` : ''}
+        <div class="actions">${st === 'open' ? `<button type="button" class="btn small" data-take="${esc(h.path)}">复制接手指令</button>` : ''}
+          <button type="button" class="btn small" data-done="${esc(h.path)}">标记完成</button></div></div>`;
+    }).join('')}</section>`;
+}
+
+function mountHandoffs(el, p) {
+  el.querySelectorAll('[data-take]').forEach((b) => b.addEventListener('click', () => {
+    const h = p.handoffs.find((x) => x.path === b.dataset.take);
+    const to = String(h.meta.to || '') || '<接手的智能体ID>';
+    copy(`接手我第二大脑里「${p.name}」项目的交接单「${h.title}」。\n（AI 会运行：node tools/handoff.mjs take "${p.slug}" --agent ${to}）`, '接手指令已复制，发给要接手的 AI 即可');
+  }));
+  el.querySelectorAll('[data-done]').forEach((b) => b.addEventListener('click', async () => {
+    if (!confirm('把这张交接单标记为已完成？')) return;
+    b.disabled = true;
+    try {
+      await saveFile(b.dataset.done, setField(await rawText(b.dataset.done), 'status', 'done'), 'web: 交接单标记完成');
+      toast(`已标记完成${state.mode === 'demo' ? '（示例模式）' : ''}`);
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    } catch (e) { toast(e.message, 'err'); b.disabled = false; }
+  }));
 }
 
 function renameDialog(p, app) {
@@ -257,6 +295,7 @@ export function dashboard() {
         <section class="card"><h2>智能体分工</h2>${bars(agentRows)}
           <form id="quick" class="quick"><input id="quick-text" placeholder="随手记一条，存进收件箱…" autocomplete="off"><button class="btn primary">记下</button></form></section>
       </div>
+      ${(() => { const r = radar(state.model); const top = r.filter((x) => x.level !== 'low').slice(0, 4); return top.length ? `<section class="card"><div class="section-head"><h2>需要留意 <span class="muted small">${r.length} 条</span></h2><a href="#/insights?tab=radar">风险雷达 →</a></div>${radarList(top)}</section>` : ''; })()}
       <section><div class="section-head"><h2>进行中的项目</h2><a href="#/projects">全部项目 →</a></div>
         <div class="cards">${active.map(projectCard).join('') || empty('还没有进行中的项目。', '<a class="btn primary" href="#/new?type=project">新建项目</a>')}</div></section>
       <section class="card"><div class="section-head"><h2>最近动态</h2><a href="#/timeline">时间线 →</a></div>
@@ -297,7 +336,7 @@ export function projectView(slug) {
   const n = needData(); if (n) return n;
   const p = project(slug);
   if (!p) return { title: '找不到', html: empty(`找不到项目 ${esc(slug)}。`) };
-  const all = [...p.sessions, ...p.docs, ...p.transcripts].sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+  const all = [...p.sessions, ...p.handoffs, ...p.docs, ...p.transcripts].sort((a, b) => (b.date || '').localeCompare(a.date || ''));
   const months = new Map();
   for (const it of all) { const m = (it.date || '未标日期').slice(0, 7); if (!months.has(m)) months.set(m, []); months.get(m).push(it); }
   const body = p.body.replace(/^#\s+.*$/m, '').trim();
@@ -310,9 +349,12 @@ export function projectView(slug) {
           <div class="chips">${p.agents.map(agentChip).join('')}${tagChips(p.tags)}</div>
           <div class="chips">${p.repos.map((r) => `<a class="chip repo" href="https://github.com/${esc(r)}" target="_blank" rel="noopener noreferrer">⎇ ${esc(r)}</a>`).join('')}</div></div>
         <div class="hero-actions">
+          <a class="btn" href="#/replay/${encodeURIComponent(p.slug)}">时间回放</a>
           ${p.exists ? `<button class="btn" id="rename" type="button">重命名</button><a class="btn" href="#/edit/${encodeURI(p.path)}">编辑项目卡片</a>` : ''}
           <a class="btn primary" href="#/new?type=session&project=${encodeURIComponent(p.slug)}">＋ 会话记录</a>
-          <a class="btn" href="#/new?type=doc&project=${encodeURIComponent(p.slug)}">＋ 文档</a></div></div>
+          <a class="btn" href="#/new?type=doc&project=${encodeURIComponent(p.slug)}">＋ 文档</a>
+          <a class="btn" href="#/new?type=handoff&project=${encodeURIComponent(p.slug)}">＋ 交接单</a></div></div>
+      ${handoffPanel(p)}
       ${p.exists ? contextPanel(p) : ''}
       <div class="grid-2 wide-left">
         <section class="card prose">${renderMarkdown(body || '_还没有项目说明。_', p.path)}</section>
@@ -326,6 +368,7 @@ export function projectView(slug) {
       const rn = el.querySelector('#rename');
       if (rn) rn.addEventListener('click', () => renameDialog(p, app));
       if (el.querySelector('#ctx')) mountContext(el, p);
+      mountHandoffs(el, p);
       const btn = el.querySelector('#load-commits');
       if (!btn) return;
       btn.addEventListener('click', async () => {
@@ -423,8 +466,11 @@ export function search(params) {
   const n = needData(); if (n) return n;
   const q = (params.get('q') || '').trim();
   const kind = params.get('kind') || '';
+  const mode = params.get('mode') || 'meaning';
   let results = [];
-  if (q) {
+  if (q && mode === 'meaning') {
+    results = semanticIndex().search(q, { limit: 150, filter: (d) => !kind || kindOf(d.it) === kind || d.it.kind === kind }).map((h) => ({ it: h.doc.it, score: h.score }));
+  } else if (q) {
     const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
     for (const it of state.model.items) {
       if (kind && kindOf(it) !== kind && it.kind !== kind) continue;
@@ -440,24 +486,32 @@ export function search(params) {
     results.sort((a, b) => b.score - a.score || (b.it.date || '').localeCompare(a.it.date || ''));
   }
   const snippet = (it) => {
+    if (mode === 'meaning') {
+      const paras = paragraphs(it.body).filter((p) => p.text.length > 8);
+      if (!paras.length) return esc(plain(it.body, 160));
+      const best = new Index(paras.map((p, i) => ({ id: i, text: p.text, p }))).search(q, { limit: 1 })[0];
+      return highlight(esc(plain((best ? best.doc.p.text : paras[0].text), 220)), q);
+    }
     const body = plain(it.body, 100000);
     const t = q.toLowerCase().split(/\s+/)[0];
     const i = body.toLowerCase().indexOf(t);
     const s = i < 0 ? body.slice(0, 160) : (i > 60 ? '…' : '') + body.slice(Math.max(0, i - 60), i + 120);
     return esc(s).replace(new RegExp(t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), (m) => `<mark>${m}</mark>`);
   };
-  const kq = (k) => `#/search?q=${encodeURIComponent(q)}${k ? '&kind=' + k : ''}`;
+  const kq = (k, m = mode) => `#/search?q=${encodeURIComponent(q)}${k ? '&kind=' + k : ''}&mode=${m}`;
   return {
     title: '搜索',
     html: `<div class="page-head"><h1>搜索</h1></div>
       <form id="sf" class="search-big"><input id="sq" value="${esc(q)}" placeholder="搜索项目、会话、文档、对话原文…（多个词用空格隔开，#标签）" autofocus></form>
-      <div class="filters">${['', 'project', 'session', 'doc', 'decision', 'bug', 'transcript', 'prompt'].map((k) => `<a class="chip ${k === kind ? 'on' : ''}" href="${kq(k)}">${k ? KIND[k] : '全部'}</a>`).join('')}</div>
+      <div class="seg tabs"><a class="chip ${mode === 'meaning' ? 'on' : ''}" href="${kq(kind, 'meaning')}">按意思找</a><a class="chip ${mode === 'exact' ? 'on' : ''}" href="${kq(kind, 'exact')}">精确关键词</a>
+        <span class="muted small">${mode === 'meaning' ? '会把"登录"和"认证、auth"这类意思相近的词一起算上，按相关程度排序' : '所有词都必须出现'}</span></div>
+      <div class="filters">${['', 'project', 'session', 'handoff', 'doc', 'decision', 'bug', 'transcript', 'prompt'].map((k) => `<a class="chip ${k === kind ? 'on' : ''}" href="${kq(k)}">${k ? KIND[k] : '全部'}</a>`).join('')}</div>
       ${q ? `<p class="muted">找到 ${results.length} 条</p>` : ''}
       <div class="rows card">${results.slice(0, 150).map(({ it }) => `<a class="row" href="${fileHref(it.path)}"><span class="dot" style="background:${agentColor(it.agent || 'other')}"></span>
         <span class="row-main"><span class="row-title">${esc(it.title)}</span><span class="row-sub">${snippet(it)}</span></span>
         <span class="row-meta"><span class="kind k-${kindOf(it)}">${KIND[kindOf(it)]}</span>${it.project ? `<span>${esc(projName(it.project))}</span>` : ''}<span>${esc(fmtDate(it.date))}</span></span></a>`).join('') || (q ? empty('没有找到。换个词试试？') : empty('输入关键词开始搜索。'))}</div>`,
     mount(el) {
-      el.querySelector('#sf').addEventListener('submit', (e) => { e.preventDefault(); location.hash = `#/search?q=${encodeURIComponent(el.querySelector('#sq').value)}${kind ? '&kind=' + kind : ''}`; });
+      el.querySelector('#sf').addEventListener('submit', (e) => { e.preventDefault(); location.hash = `#/search?q=${encodeURIComponent(el.querySelector('#sq').value)}${kind ? '&kind=' + kind : ''}&mode=${mode}`; });
       const inp = el.querySelector('#sq'); inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length);
     },
   };
@@ -473,7 +527,8 @@ export function fileView(path) {
   const facts = [
     ['类型', KIND[kindOf(it)] || it.subtype], ['日期', fmtDate(it.date)], ['智能体', it.agent ? agentName(it.agent) : ''], ['模型', m.model],
     ['项目', it.project ? `<a href="#/project/${encodeURIComponent(it.project)}">${esc(projName(it.project))}</a>` : ''], ['时长', m.duration_min ? m.duration_min + ' 分钟' : ''],
-    ['Token', m.tokens], ['费用', m.cost_usd ? '$' + m.cost_usd : ''], ['评分', m.rating ? '★'.repeat(+m.rating || 0) : ''], ['轮数', m.turns],
+    ['状态', it.kind === 'handoff' ? `${HSTATUS[m.status || 'open'] || m.status}${m.taken_by ? ' · ' + agentName(String(m.taken_by)) : ''}` : ''], ['交给', it.kind === 'handoff' ? (m.to ? agentName(String(m.to)) : '任何智能体') : ''],
+    ['Token', m.tokens ? Number(m.tokens).toLocaleString() : ''], ['费用', m.cost_usd ? '$' + m.cost_usd : ''], ['评分', m.rating ? '★'.repeat(+m.rating || 0) : ''], ['轮数', m.turns],
   ].filter(([, v]) => v);
   const cfg = getConfig();
   const ghUrl = `https://github.com/${cfg.owner}/${cfg.repo}/blob/${cfg.branch}/${path.split('/').map(encodeURIComponent).join('/')}`;
@@ -490,6 +545,7 @@ export function fileView(path) {
       ${it.tags.length || commits.length ? `<div class="chips">${tagChips(it.tags)}${commits.map((c) => `<span class="chip">⎔ ${esc(c)}</span>`).join('')}</div>` : ''}
       <article class="card prose ${it.kind === 'transcript' ? 'transcript' : ''}" id="body">${renderMarkdown(it.body, path)}</article>
       ${it.truncated ? `<div class="center"><button class="btn primary" id="more">加载完整对话原文</button></div>` : ''}
+      ${(() => { const sim = similarItems(path, 6); return sim.length ? `<section class="card"><h2>相似内容 <span class="muted small">按意思找到的相近记录，可能是以前解决过的类似问题</span></h2><div class="rows">${sim.map((s) => row(s.doc.it)).join('')}</div></section>` : ''; })()}
       ${backlinks.length ? `<section class="card"><h2>引用了这篇的文件</h2><div class="rows">${backlinks.map((b) => row(b)).join('')}</div></section>` : ''}`,
     mount(el) {
       const bodyEl = el.querySelector('#body');
@@ -526,6 +582,7 @@ const TEMPLATES = {
   project: ({ slug, title }) => `---\ntype: project\nname: ${title}\nstatus: active\nstarted: ${today()}\nrepos: []\nagents: [claude, codex, antigravity]\ntags: []\nlocal_paths: []\n---\n# ${title}\n\n一句话说明这个项目是做什么的。\n\n## 当前进展\n\n- \n\n## 下一步\n\n- \n\n## 关键背景\n\n`,
   session: ({ title, agent }) => `---\ntype: session\ndate: ${nowStamp().iso}\nagent: ${agent}\nmodel: \ntitle: ${title}\ntags: []\nduration_min: \ntokens: \ncost_usd: \ncommits: []\n---\n## 我的需求\n\n\n\n## AI 做了什么\n\n\n\n## 结果\n\n\n\n## 决定与原因\n\n- \n\n## 问题与解决\n\n- \n\n## 下一步\n\n- \n`,
   doc: ({ title, subtype, agent }) => `---\ntype: ${subtype}\ndate: ${today()}\ntitle: ${title}\nagent: ${agent}\ntags: []\n---\n# ${title}\n\n`,
+  handoff: ({ title, agent, to }) => `---\ntype: handoff\ndate: ${nowStamp().iso}\nfrom: ${agent}\nto: ${to}\nstatus: open\ntitle: ${title}\ntaken_by: \ntaken_at: \n---\n## 目标\n\n\n\n## 已经完成\n\n- \n\n## 进行到一半 / 卡在哪里\n\n- \n\n## 接下来具体要做\n\n1. \n\n## 关键文件和位置\n\n- \n\n## 注意事项和坑\n\n- \n\n## 怎么验证做对了\n\n- \n`,
   prompt: ({ title }) => `---\ntype: prompt\ntitle: ${title}\nrating: 5\nagents: [claude, codex, antigravity]\ntags: []\n---\n## 用途\n\n\n\n## 提示词\n\n\`\`\`\n在这里写提示词\n\`\`\`\n\n## 效果说明\n\n`,
 };
 
@@ -533,7 +590,7 @@ export function newFile(params) {
   const n = needData(); if (n) return n;
   const type = params.get('type') || 'session';
   const proj = params.get('project') || (state.model.projects[0] && state.model.projects[0].slug) || '';
-  const types = [['session', '会话记录'], ['doc', '文档 / 决策 / 问题'], ['project', '新项目'], ['prompt', '提示词']];
+  const types = [['session', '会话记录'], ['doc', '文档 / 决策 / 问题'], ['handoff', '交接单'], ['project', '新项目'], ['prompt', '提示词']];
   return {
     title: '新建',
     html: `<div class="page-head"><h1>新建</h1></div>
@@ -541,9 +598,10 @@ export function newFile(params) {
         <div class="seg">${types.map(([v, l]) => `<a class="chip ${v === type ? 'on' : ''}" href="#/new?type=${v}${proj ? '&project=' + encodeURIComponent(proj) : ''}">${l}</a>`).join('')}</div>
         <label>标题<input id="title" required placeholder="${type === 'project' ? '例如：登录系统' : '一句话说清楚这是什么'}"></label>
         ${type === 'project' ? `<label>文件夹名（小写英文和连字符）<input id="slug" required pattern="[a-z0-9][a-z0-9\\-]*" placeholder="例如 login-system"></label>` : ''}
-        ${type === 'session' || type === 'doc' ? `<label>项目<select id="project">${state.model.projects.map((p) => `<option value="${esc(p.slug)}" ${p.slug === proj ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>` : ''}
+        ${type === 'session' || type === 'doc' || type === 'handoff' ? `<label>项目<select id="project">${state.model.projects.map((p) => `<option value="${esc(p.slug)}" ${p.slug === proj ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>` : ''}
         ${type === 'doc' ? `<label>种类<select id="subtype"><option value="doc">普通文档</option><option value="decision">决策记录</option><option value="bug">问题与解决</option></select></label>` : ''}
-        ${type === 'session' || type === 'doc' ? `<label>记录者<select id="agent"><option value="me">我自己</option>${state.model.agents.map((a) => `<option value="${esc(a)}">${esc(agentName(a))}</option>`).join('')}</select></label>` : ''}
+        ${type === 'handoff' ? `<label>交给谁<select id="to"><option value="">任何智能体</option>${state.model.agents.map((a) => `<option value="${esc(a)}">${esc(agentName(a))}</option>`).join('')}</select></label>` : ''}
+        ${type === 'session' || type === 'doc' || type === 'handoff' ? `<label>${type === 'handoff' ? '交接人' : '记录者'}<select id="agent"><option value="me">我自己</option>${state.model.agents.map((a) => `<option value="${esc(a)}">${esc(agentName(a))}</option>`).join('')}</select></label>` : ''}
         <div class="actions"><button class="btn primary">下一步：填写内容</button></div>
       </form>`,
     mount(el) {
@@ -559,6 +617,8 @@ export function newFile(params) {
           path = `projects/${slug}/README.md`; text = TEMPLATES.project({ slug, title });
         } else if (type === 'session') {
           path = `projects/${v('project')}/sessions/${s.date}-${s.time}-${v('agent')}-${slugify(title)}.md`; text = TEMPLATES.session({ title, agent: v('agent') });
+        } else if (type === 'handoff') {
+          path = `projects/${v('project')}/handoffs/${s.date}-${s.time}-${v('agent')}-${slugify(title)}.md`; text = TEMPLATES.handoff({ title, agent: v('agent'), to: v('to') });
         } else if (type === 'doc') {
           path = `projects/${v('project')}/docs/${s.date}-${slugify(title)}.md`; text = TEMPLATES.doc({ title, subtype: v('subtype'), agent: v('agent') });
         } else {
@@ -793,6 +853,7 @@ function rulesText(dir, id) {
 
 - 开始一个项目的工作前：先运行 \`git -C "${d}" pull --rebase\`，再按 \`${d}${s}AGENTS.md\` 里的规则找到当前项目，读取它的 README.md 了解进展。
 - 用户让你"读取某项目某时段的上下文"时：运行 \`node "${d}${s}tools${s}context.mjs" "<项目名>" --agent ${id || '<你的ID>'} --since <开始日期> --until <结束日期>\`，完整读完输出，只用这些内容。
+- 用户说"接着干/接手"、"交接给某个 AI"或问"当初为什么……"时：按 \`${d}${s}AGENTS.md\` 里对应的流程运行 \`tools${s}handoff.mjs\` 或 \`tools${s}why.mjs\`。
 - 完成一段有意义的工作后：按 \`${d}${s}AGENTS.md\` 的规则写会话记录、更新项目进展，然后提交并推送。
 - 用户说"不要记录"时就不记录。绝对不要把密钥、令牌、密码写进第二大脑。`;
 }
@@ -924,6 +985,464 @@ export function settings() {
       dir.addEventListener('input', () => { localStorage.setItem('hb.localDir', dir.value.trim()); rules(); });
       who.addEventListener('change', rules);
       rules();
+    },
+  };
+}
+
+// ---------- import chats from other AIs ----------
+const IMPORT_AGENTS = { chatgpt: { name: 'ChatGPT', color: '#9cc3b0' }, 'claude-web': { name: 'Claude 网页版', color: '#c9a48d' } };
+
+export function importView() {
+  const n = needData(); if (n) return n;
+  const projOpts = state.model.projects.filter((p) => p.exists).map((p) => `<option value="${esc(p.slug)}">${esc(p.name)}</option>`).join('');
+  const agentOpts = (sel) => [...new Set([...state.model.agents, 'chatgpt', 'claude-web', 'gemini', 'deepseek', 'other'])].map((a) => `<option value="${esc(a)}" ${a === sel ? 'selected' : ''}>${esc(agentName(a) === a && IMPORT_AGENTS[a] ? IMPORT_AGENTS[a].name : agentName(a))}</option>`).join('');
+  return {
+    title: '导入对话',
+    html: `<div class="page-head"><h1>导入对话</h1><p class="muted">把其他地方的 AI 聊天记录存进第二大脑，格式和本机导入的对话原文一样。常见的密钥格式会替换成 [REDACTED]。导入前可以先预览、勾选。</p></div>
+      <div class="seg tabs" id="src"><button type="button" class="chip on" data-src="file">ChatGPT / Claude.ai 导出文件</button><button type="button" class="chip" data-src="paste">粘贴文字（任何 AI）</button></div>
+      <section class="card form" id="src-file">
+        <p class="muted small">ChatGPT：设置 → 数据管理 → 导出数据，邮件里下载 zip 并解压。Claude.ai：Settings → Privacy → Export data。两者都选里面的 <code>conversations.json</code>。文件只在这个浏览器里读取。</p>
+        <label>选择 conversations.json<input type="file" id="file" accept=".json,application/json"></label>
+      </section>
+      <section class="card form" id="src-paste" hidden>
+        <p class="muted small">每段话前面写上说话人，例如 <code>我：</code> / <code>AI：</code>，或 <code>User:</code> / <code>Assistant:</code>。从 ChatGPT 网页直接复制时自带的 "You said:" / "ChatGPT said:" 也能识别。</p>
+        <div class="grid-3"><label>标题<input id="p-title" placeholder="不填就用第一句话"></label><label>对话时间<input id="p-date" type="datetime-local"></label><label>是哪个 AI<select id="p-agent">${agentOpts('chatgpt')}</select></label></div>
+        <label>对话内容<textarea id="p-text" rows="12" placeholder="我：帮我看看这段代码为什么报错&#10;AI：问题出在第 12 行……"></textarea></label>
+        <div class="actions"><button type="button" class="btn" id="p-parse">识别</button></div>
+      </section>
+      <section class="card" id="preview" hidden>
+        <div class="section-head"><h2 id="pv-title">预览</h2><input id="pv-q" placeholder="按标题筛选…" class="pv-q"></div>
+        <div class="batch">
+          <label class="check"><input type="checkbox" id="pv-all"> 全选</label><span class="muted" id="pv-count"></span>
+          <label class="inline">存为<select id="pv-agent">${agentOpts('chatgpt')}</select></label>
+          <label class="inline">归入<select id="pv-proj"><option value="">未归类</option>${projOpts}</select></label>
+          <button class="btn primary" id="pv-go" disabled>导入</button>
+        </div>
+        <div class="rows" id="pv-list"></div>
+      </section>`,
+    mount(el, app) {
+      const $ = (s) => el.querySelector(s);
+      let convs = [], kind = '';
+      const tabs = [...el.querySelectorAll('#src .chip')];
+      tabs.forEach((b) => b.addEventListener('click', () => {
+        tabs.forEach((x) => x.classList.toggle('on', x === b));
+        $('#src-file').hidden = b.dataset.src !== 'file'; $('#src-paste').hidden = b.dataset.src !== 'paste';
+      }));
+      const d = new Date(); d.setMinutes(d.getMinutes() - d.getTimezoneOffset());
+      $('#p-date').value = d.toISOString().slice(0, 16);
+      let mod;
+      const lib = async () => (mod ||= await import('./chatimport.js'));
+      const pathFor = (c, agent) => mod.transcriptPath(agent, c);
+      const render = () => {
+        const agent = $('#pv-agent').value;
+        const qv = $('#pv-q').value.trim().toLowerCase();
+        const shown = convs.map((c, i) => ({ c, i })).filter(({ c }) => !qv || c.title.toLowerCase().includes(qv));
+        $('#pv-list').innerHTML = shown.slice(0, 600).map(({ c, i }) => {
+          const exists = state.tree.has(pathFor(c, agent));
+          const first = (c.turns.find((t) => t.role === 'user') || {}).text || '';
+          return `<div class="row-pick"><input type="checkbox" class="pick" data-i="${i}" ${c._on ? 'checked' : ''} aria-label="选择 ${esc(c.title)}">
+            <div class="row"><span class="dot" style="background:${agentColor(agent)}"></span><span class="row-main"><span class="row-title">${esc(c.title || '未命名对话')}</span><span class="row-sub">${esc(plain(first, 100))}</span></span>
+            <span class="row-meta">${exists ? '<span class="kind">已导入过，会更新</span>' : ''}<span>${c.turns.filter((t) => t.role !== 'note').length} 轮</span><span>${esc(localDate(c.start))}</span></span></div></div>`;
+        }).join('') + (shown.length > 600 ? `<p class="muted small">只显示前 600 段，用上面的筛选缩小范围。</p>` : '') || empty('没有对话。');
+        sync();
+      };
+      const localDate = (dt) => mod ? mod.localStamp(dt) : '';
+      const sync = () => {
+        const k = convs.filter((c) => c._on).length;
+        $('#pv-count').textContent = `共 ${convs.length} 段，已选 ${k} 段`;
+        $('#pv-go').disabled = !k;
+        $('#pv-all').checked = k && k === convs.length;
+      };
+      const show = (list, k, label) => {
+        convs = list; kind = k;
+        convs.forEach((c) => { c._on = list.length === 1; });
+        if (IMPORT_AGENTS[k]) $('#pv-agent').value = k;
+        $('#pv-title').textContent = label;
+        $('#preview').hidden = false;
+        render();
+        $('#preview').scrollIntoView({ behavior: 'smooth', block: 'start' });
+      };
+      $('#file').addEventListener('change', async (e) => {
+        const f = e.target.files[0]; if (!f) return;
+        try {
+          await lib();
+          const { kind: k, convs: list } = mod.parseExport(await f.text());
+          show(list, k, `${k === 'chatgpt' ? 'ChatGPT' : 'Claude.ai'} 导出 · ${list.length} 段对话`);
+        } catch (err) { toast(err.message, 'err'); }
+      });
+      $('#p-parse').addEventListener('click', async () => {
+        await lib();
+        const text = $('#p-text').value;
+        const c = mod.parsePasted(text, { title: $('#p-title').value.trim(), date: $('#p-date').value ? new Date($('#p-date').value) : new Date() });
+        if (!c.turns.some((t) => t.role === 'user') || !c.turns.some((t) => t.role === 'assistant')) { toast('没有识别出"我"和"AI"两方。请在每段话前面写上「我：」或「AI：」。', 'err'); return; }
+        $('#pv-agent').value = $('#p-agent').value;
+        show([c], 'paste', `粘贴的对话 · ${c.turns.length} 段发言`);
+      });
+      $('#pv-q').addEventListener('input', render);
+      $('#pv-agent').addEventListener('change', render);
+      $('#pv-list').addEventListener('change', (e) => { if (e.target.classList.contains('pick')) { convs[+e.target.dataset.i]._on = e.target.checked; sync(); } });
+      $('#pv-all').addEventListener('change', () => { const qv = $('#pv-q').value.trim().toLowerCase(); convs.forEach((c) => { if (!qv || c.title.toLowerCase().includes(qv)) c._on = $('#pv-all').checked; }); render(); });
+      $('#pv-go').addEventListener('click', async () => {
+        const agent = $('#pv-agent').value, slug = $('#pv-proj').value;
+        const chosen = convs.filter((c) => c._on);
+        if (!confirm(`把 ${chosen.length} 段对话导入第二大脑${slug ? `，归入「${projName(slug)}」` : '（未归类）'}？会在 GitHub 上生成一次提交。`)) return;
+        const go = $('#pv-go'); go.disabled = true; go.textContent = '导入中…';
+        try {
+          let red = 0;
+          const changes = [];
+          for (const c of chosen) {
+            const path = pathFor(c, agent);
+            const old = state.files.get(path);
+            const keep = !slug && old ? String(old.meta.project || '') : slug;
+            const md = mod.toMarkdown(c, { agent, project: keep });
+            red += md.redactions;
+            changes.push({ path, content: md.text });
+          }
+          let nextHb = null;
+          if (!state.hb.agents.some((a) => a.id === agent) && agent !== 'other') {
+            nextHb = structuredClone(state.hb);
+            const preset = IMPORT_AGENTS[agent];
+            nextHb.agents.push({ id: agent, name: preset ? preset.name : agent, color: preset ? preset.color : '#9aa6b2' });
+            changes.push({ path: 'hyperbrain.json', content: JSON.stringify(nextHb, null, 2) + '\n' });
+          }
+          await commitFiles(changes, `web: 导入 ${chosen.length} 段 ${agentName(agent)} 对话`);
+          if (nextHb) applyHb(nextHb);
+          toast(`已导入 ${chosen.length} 段对话${red ? `，替换了 ${red} 处疑似密钥` : ''}${state.mode === 'demo' ? '（示例模式）' : ''}`);
+          location.hash = '#/transcripts' + (slug ? '?project=' + encodeURIComponent(slug) : '?agent=' + encodeURIComponent(agent));
+        } catch (err) { toast(err.message, 'err'); go.disabled = false; go.textContent = '导入'; }
+      });
+    },
+  };
+}
+
+// ---------- insights: cost & efficiency + risk radar ----------
+function radarList(list, { limit = 100 } = {}) {
+  if (!list.length) return empty('一切正常，没有需要留意的事。');
+  return `<div class="radar">${list.slice(0, limit).map((r) => `<a class="radar-item lv-${r.level}" href="${r.href}"><span class="lv"></span>
+    <span class="row-main"><span class="row-title">${esc(r.title)}</span><span class="radar-detail">${esc(r.detail)}</span></span></a>`).join('')}</div>`;
+}
+
+export function insightsView(params) {
+  const n = needData(); if (n) return n;
+  const tab = params.get('tab') || 'cost';
+  const range = params.get('range') || 'all';
+  const q = (k, v) => { const p = new URLSearchParams(params); p.set(k, v); return '#/insights?' + p.toString(); };
+  const head = `<div class="page-head"><h1>洞察</h1><p class="muted">花了多少、谁擅长什么、哪里需要留意。数据来自会话记录和对话原文的文件头。</p></div>
+    <div class="seg tabs"><a class="chip ${tab === 'cost' ? 'on' : ''}" href="${q('tab', 'cost')}">成本与效率</a><a class="chip ${tab === 'radar' ? 'on' : ''}" href="${q('tab', 'radar')}">风险雷达</a></div>`;
+  return {
+    title: '洞察',
+    html: head + '<div id="ins"><p class="muted">计算中…</p></div>',
+    async mount(el) {
+      const I = await import('./insights.js');
+      const C = await import('./charts.js');
+      const box = el.querySelector('#ins');
+      if (tab === 'radar') {
+        const list = I.radar(state.model);
+        const c = (l) => list.filter((r) => r.level === l).length;
+        box.innerHTML = `<div class="tiles"><div class="tile"><span class="tile-k">需要尽快处理</span><span class="tile-v lv-text-high">${c('high')}</span></div>
+          <div class="tile"><span class="tile-k">值得留意</span><span class="tile-v lv-text-mid">${c('mid')}</span></div><div class="tile"><span class="tile-k">小建议</span><span class="tile-v">${c('low')}</span></div></div>
+          <section class="card">${radarList(list)}</section>
+          <p class="muted small">规则：进行中的项目 21 天没有记录算停滞；"下一步"14 天没推进算搁置；交接单 2 天没人接手、接手 7 天没完成会提醒；不同记录里相似的问题出现 2 次以上会合并提醒；本月 token 超过前三个月平均 2 倍会提醒。</p>`;
+        return;
+      }
+      const since = range === 'all' ? '' : new Date(Date.now() - +range * 864e5).toISOString().slice(0, 10);
+      const u = I.usage(state.model.items, { since });
+      const t = u.total;
+      const avg = (a, b) => (b ? a / b : 0);
+      const fmtMin = (m) => (m >= 60 ? `${(m / 60).toFixed(1)} 小时` : `${Math.round(m)} 分钟`);
+      const projRows = [...u.byProject].sort((a, b) => b[1].tokens - a[1].tokens || b[1].n - a[1].n);
+      const maxTok = Math.max(1, ...projRows.map(([, v]) => v.tokens));
+      const agentRows = [...u.byAgent].sort((a, b) => b[1].n - a[1].n);
+      const months = [...u.byMonth.keys()].sort().slice(-12);
+      const tasks = [...I.TASKS.map(([k, l]) => [k, l]), ['other', '其他']];
+      const agentsUsed = agentRows.map(([a]) => a);
+      const cell = (a, k) => u.matrix.get(`${a}|${k}`);
+      const maxCell = Math.max(1, ...[...u.matrix.values()].map((v) => v.n));
+      box.innerHTML = `
+        <div class="filters">${[['30', '30 天'], ['90', '90 天'], ['365', '一年'], ['all', '全部']].map(([v, l]) => `<a class="chip ${v === range ? 'on' : ''}" href="${q('range', v)}">${l}</a>`).join('')}</div>
+        <div class="tiles">
+          <div class="tile"><span class="tile-k">Token</span><span class="tile-v">${C.compact(t.tokens)}</span><span class="tile-s">${t.tokens.toLocaleString()}</span></div>
+          <div class="tile"><span class="tile-k">记录的费用</span><span class="tile-v">${t.cost ? '$' + t.cost.toFixed(2) : '—'}</span><span class="tile-s">会话记录里填的 cost_usd</span></div>
+          <div class="tile"><span class="tile-k">记录的时长</span><span class="tile-v">${t.minutes ? fmtMin(t.minutes) : '—'}</span><span class="tile-s">会话记录里填的 duration_min</span></div>
+          <div class="tile"><span class="tile-k">对话轮数</span><span class="tile-v">${t.turns.toLocaleString()}</span><span class="tile-s">${t.actions.toLocaleString()} 次 AI 操作</span></div>
+          <div class="tile"><span class="tile-k">记录</span><span class="tile-v">${t.n}</span><span class="tile-s">${t.sessions} 会话 · ${t.transcripts} 原文</span></div>
+        </div>
+        <section class="card"><h2>每月 token <span class="muted small">按智能体分色</span></h2>
+          ${C.stackedColumns(months.map((m) => ({ label: m.slice(2).replace('-', '/'), parts: agentsUsed.map((a) => ({ key: a, value: u.byMonth.get(m).get(a) || 0 })) })))}
+          <div class="legend">${agentsUsed.map((a) => `<span><i style="background:${agentColor(a)}"></i>${esc(agentName(a))}</span>`).join('')}</div></section>
+        <section class="card scroll-x"><h2>每个项目</h2>
+          <table class="data-table"><thead><tr><th>项目</th><th>Token</th><th></th><th>费用</th><th>时长</th><th>会话</th><th>原文</th><th>最近</th></tr></thead><tbody>
+          ${projRows.map(([slug, v]) => `<tr><td>${slug ? `<a href="#/project/${encodeURIComponent(slug)}">${esc(projName(slug))}</a>` : '<span class="muted">未归类</span>'}</td>
+            <td class="num">${v.tokens ? v.tokens.toLocaleString() : '—'}</td><td class="bar-cell"><span class="bar-track"><span class="bar-fill" style="width:${(v.tokens / maxTok) * 100}%;background:${slug ? projectColor(slug) : 'var(--faint)'}"></span></span></td>
+            <td class="num">${v.cost ? '$' + v.cost.toFixed(2) : '—'}</td><td class="num">${v.minutes ? fmtMin(v.minutes) : '—'}</td><td class="num">${v.sessions}</td><td class="num">${v.transcripts}</td><td class="num muted">${esc(fmtDate(v.last).slice(0, 10))}</td></tr>`).join('')}
+          </tbody></table></section>
+        <section class="card scroll-x"><h2>每个智能体</h2>
+          <table class="data-table"><thead><tr><th>智能体</th><th>记录</th><th>Token</th><th>每段对话平均 token</th><th>平均轮数</th><th>每轮操作</th><th>平均时长</th><th>平均评分</th></tr></thead><tbody>
+          ${agentRows.map(([a, v]) => `<tr><td><span class="th-agent" style="--c:${agentColor(a)}">${esc(agentName(a))}</span></td><td class="num">${v.n}</td><td class="num">${C.compact(v.tokens)}</td>
+            <td class="num">${v.transcripts ? C.compact(avg(v.tokens, v.n)) : '—'}</td><td class="num">${v.transcripts ? avg(v.turns, v.transcripts).toFixed(1) : '—'}</td><td class="num">${v.turns ? avg(v.actions, v.turns).toFixed(1) : '—'}</td>
+            <td class="num">${v.minutes ? fmtMin(avg(v.minutes, v.sessions)) : '—'}</td><td class="num">${v.ratingN ? '★ ' + avg(v.ratingSum, v.ratingN).toFixed(1) : '—'}</td></tr>`).join('')}
+          </tbody></table></section>
+        <section class="card scroll-x"><h2>谁在做什么 <span class="muted small">按标题、标签和第一句话猜任务类型；格子越亮次数越多</span></h2>
+          <table class="data-table matrix"><thead><tr><th></th>${tasks.map(([, l]) => `<th>${l}</th>`).join('')}</tr></thead><tbody>
+          ${agentsUsed.map((a) => `<tr><td><span class="th-agent" style="--c:${agentColor(a)}">${esc(agentName(a))}</span></td>${tasks.map(([k, l]) => { const v = cell(a, k); return `<td class="mx" style="--a:${v ? (0.12 + 0.6 * v.n / maxCell).toFixed(2) : 0}" title="${v ? esc(`${agentName(a)} · ${l}：${v.n} 次${v.tokens ? `，平均 ${C.compact(v.tokens / v.n)} token` : ''}${v.turns ? `，平均 ${(v.turns / Math.max(1, v.transcripts)).toFixed(1)} 轮` : ''}${v.ratingN ? `，平均评分 ${(v.ratingSum / v.ratingN).toFixed(1)}` : ''}`) : ''}">${v ? v.n : ''}</td>`; }).join('')}</tr>`).join('')}
+          </tbody></table>
+          <p class="muted small">这里只统计次数和用量，不代表做得好不好。在会话记录的文件头里填 <code>rating: 1-5</code>，"平均评分"就会出现，之后可以看出谁在哪类任务上更靠谱。</p></section>
+        ${u.byModel.size ? `<section class="card"><h2>模型</h2>${bars([...u.byModel].sort((a, b) => b[1].tokens - a[1].tokens).slice(0, 10).map(([m, v]) => ({ label: m, value: v.tokens || v.n, color: 'var(--accent)' })))}<p class="muted small">有 token 数据时按 token，否则按记录数。</p></section>` : ''}`;
+    },
+  };
+}
+
+// ---------- time replay of one project ----------
+export function replayView(slug) {
+  const n = needData(); if (n) return n;
+  const p = project(slug);
+  if (!p) return { title: '找不到', html: empty(`找不到项目 ${esc(slug)}。`) };
+  const events = [...p.sessions, ...p.docs, ...p.transcripts, ...p.handoffs].filter((i) => i.date).sort((a, b) => a.date.localeCompare(b.date));
+  if (!events.length) return { title: '时间回放', html: `<div class="crumbs"><a href="#/project/${encodeURIComponent(slug)}">${esc(p.name)}</a> / 时间回放</div>` + empty('这个项目还没有带日期的记录，没法回放。') };
+  return {
+    title: `${p.name} · 时间回放`,
+    html: `<div class="crumbs"><a href="#/projects">项目</a> / <a href="#/project/${encodeURIComponent(slug)}">${esc(p.name)}</a> / 时间回放</div>
+      <div class="page-head"><h1>${esc(p.name)} <span class="muted">时间回放</span></h1>
+        <div class="actions"><button class="btn primary" id="rp-play">▶ 播放</button><select id="rp-speed"><option value="1">1×</option><option value="2" selected>2×</option><option value="5">5×</option></select></div></div>
+      <section class="card replay-stage">
+        <div class="rp-date"><span id="rp-day"></span><span class="muted" id="rp-step"></span></div>
+        <div id="rp-chart"></div>
+        <input type="range" id="rp-range" min="0" max="${events.length - 1}" value="0" aria-label="拖动时间">
+        <p class="muted small">拖动滑块、点图上的点，或用键盘 ← → 一步步看。</p>
+      </section>
+      <div class="grid-2 wide-left">
+        <section class="card"><div id="rp-event"></div></section>
+        <section class="card"><h2>到这一刻为止</h2><div id="rp-stats"></div>
+          <h2 class="rp-h2">当时的项目卡片</h2><div id="rp-readme">${state.mode === 'live' ? '<button class="btn small" id="rp-hist">加载项目卡片的历史版本</button><p class="muted small">从 GitHub 读取 README 的修改历史（会用掉十几到几十次 API 请求）。</p>' : '<p class="muted small">示例模式没有修改历史。连接真实数据后，这里会显示每个时刻项目卡片上写的"当前进展"和"下一步"。</p>'}</div></section>
+      </div>`,
+    mount(el, app) {
+      const $ = (s) => el.querySelector(s);
+      const t = (it) => new Date(it.date.length <= 10 ? it.date + 'T12:00' : it.date).getTime();
+      const t0 = t(events[0]), t1 = Math.max(t(events[events.length - 1]), t0 + 864e5);
+      const W = 900, H = 170, L = 10, R = 10, T = 14, B = 24;
+      const x = (ts) => L + ((ts - t0) / (t1 - t0)) * (W - L - R);
+      const y = (k) => H - B - (k / events.length) * (H - B - T);
+      let path = `M ${x(t0)} ${y(0)}`;
+      events.forEach((e, i) => { path += ` L ${x(t(e))} ${y(i)} L ${x(t(e))} ${y(i + 1)}`; });
+      const dots = events.map((e, i) => `<circle class="rp-dot" data-i="${i}" cx="${x(t(e))}" cy="${y(i + 1)}" r="${e.kind === 'session' ? 5.5 : 4.5}" fill="${agentColor(e.agent || 'other')}"><title>${esc(`${fmtDate(e.date)} · ${KIND[kindOf(e)] || e.kind} · ${e.title}`)}</title></circle>`).join('');
+      const ticks = []; const span = t1 - t0; const step = span > 300 * 864e5 ? 'm3' : span > 60 * 864e5 ? 'm' : 'w';
+      for (let d = new Date(t0); d.getTime() <= t1; ) {
+        if (step === 'w') { ticks.push(new Date(d)); d.setDate(d.getDate() + 7); } else { d = new Date(d.getFullYear(), d.getMonth() + (ticks.length ? (step === 'm3' ? 3 : 1) : 1), 1); if (d.getTime() <= t1) ticks.push(new Date(d)); }
+      }
+      $('#rp-chart').innerHTML = `<svg class="rp-svg" viewBox="0 0 ${W} ${H}">
+        ${ticks.map((d) => `<line class="tl-grid" x1="${x(d.getTime())}" x2="${x(d.getTime())}" y1="${T}" y2="${H - B}"/><text class="tl-tick" x="${x(d.getTime()) + 3}" y="${H - 8}">${d.getMonth() + 1}/${d.getDate()}</text>`).join('')}
+        <path class="rp-area" d="${path} L ${x(t1)} ${y(events.length)} L ${x(t1)} ${H - B} L ${x(t0)} ${H - B} Z"/><path class="rp-line" d="${path}"/>
+        <line id="rp-cursor" class="rp-cursor" y1="${T - 6}" y2="${H - B}"/>${dots}</svg>`;
+      const svg = $('.rp-svg');
+      let readmeHist = null;   // [{ date, text }]
+      const sectionList = (body, h) => section(body, h).split('\n').map((l) => l.replace(/^\s*([-*]|\d+[.、)])\s*/, '').trim()).filter(Boolean);
+      const show = (i) => {
+        const e = events[i];
+        $('#rp-range').value = i;
+        $('#rp-day').textContent = fmtDate(e.date);
+        const days = Math.floor((t(e) - t0) / 864e5) + 1;
+        $('#rp-step').textContent = ` · 第 ${days} 天 · 第 ${i + 1}/${events.length} 条`;
+        const cx = x(t(e));
+        const cur = svg.querySelector('#rp-cursor'); cur.setAttribute('x1', cx); cur.setAttribute('x2', cx);
+        svg.querySelectorAll('.rp-dot').forEach((d) => { const k = +d.dataset.i; d.classList.toggle('future', k > i); d.classList.toggle('now', k === i); });
+        const parts = e.kind === 'session' ? ['AI 做了什么', '结果', '决定与原因'].map((h) => [h, section(e.body, h)]).filter(([, v]) => v)
+          : e.kind === 'handoff' ? [['接下来具体要做', section(e.body, '接下来具体要做')]] : [];
+        const excerpt = parts.length ? parts.map(([h, v]) => `<h3>${h}</h3><p>${esc(plain(v, 220))}</p>`).join('') : `<p>${esc(plain(e.kind === 'transcript' ? e.body.replace(/^###\s+(我|AI)\b[^\n]*$/gm, '') : e.body, 320))}</p>`;
+        const recent = events.slice(Math.max(0, i - 5), i).reverse();
+        $('#rp-event').innerHTML = `<div class="rp-kind"><span class="kind k-${kindOf(e)}">${KIND[kindOf(e)] || e.kind}</span><span class="muted small">${esc(agentName(e.agent))} · ${esc(fmtDate(e.date))}</span></div>
+          <h2 class="rp-title"><a href="${fileHref(e.path)}">${esc(e.title)}</a></h2><div class="rp-excerpt">${excerpt}</div>
+          ${recent.length ? `<h3>在这之前</h3><div class="rows">${recent.map((r, k) => `<a class="row" style="opacity:${1 - k * 0.15}" href="${fileHref(r.path)}"><span class="dot" style="background:${agentColor(r.agent || 'other')}"></span><span class="row-main"><span class="row-title">${esc(r.title)}</span></span><span class="row-meta"><span>${esc(fmtDate(r.date))}</span></span></a>`).join('')}</div>` : ''}`;
+        const upto = events.slice(0, i + 1);
+        const by = new Map(); upto.forEach((u) => by.set(u.agent || 'other', (by.get(u.agent || 'other') || 0) + 1));
+        const cnt = (k) => upto.filter((u) => u.kind === k).length;
+        const tok = upto.reduce((a, u) => a + (Number(u.meta.tokens) || 0), 0);
+        $('#rp-stats').innerHTML = `<div class="facts rp-facts"><div><span>天数</span><b>${days}</b></div><div><span>会话</span><b>${cnt('session')}</b></div><div><span>文档</span><b>${cnt('doc')}</b></div><div><span>对话原文</span><b>${cnt('transcript')}</b></div>${tok ? `<div><span>Token</span><b>${tok.toLocaleString()}</b></div>` : ''}</div>`
+          + bars([...by].sort((a, b) => b[1] - a[1]).map(([a, v]) => ({ label: agentName(a), value: v, color: agentColor(a) })));
+        if (readmeHist) {
+          const v = [...readmeHist].reverse().find((h) => new Date(h.date).getTime() <= t(e) + 60000) || readmeHist[0];
+          const prog = sectionList(v.text, '当前进展'), next = sectionList(v.text, '下一步');
+          $('#rp-readme').innerHTML = `<p class="muted small">项目卡片在 ${esc(fmtDate(v.date))} 的版本</p><h3>当前进展</h3>${prog.length ? `<ul>${prog.map((l) => `<li>${esc(plain(l, 120))}</li>`).join('')}</ul>` : '<p class="muted">（空）</p>'}<h3>下一步</h3>${next.length ? `<ul>${next.map((l) => `<li>${esc(plain(l, 120))}</li>`).join('')}</ul>` : '<p class="muted">（空）</p>'}`;
+        }
+      };
+      let i = 0, timer = null;
+      const stop = () => { clearInterval(timer); timer = null; $('#rp-play').textContent = '▶ 播放'; };
+      const play = () => {
+        if (i >= events.length - 1) i = 0;
+        $('#rp-play').textContent = '❚❚ 暂停';
+        timer = setInterval(() => { if (i >= events.length - 1) { stop(); return; } show(++i); }, 1000 / +$('#rp-speed').value);
+      };
+      $('#rp-play').addEventListener('click', () => (timer ? stop() : play()));
+      $('#rp-speed').addEventListener('change', () => { if (timer) { stop(); play(); } });
+      $('#rp-range').addEventListener('input', (e) => { stop(); i = +e.target.value; show(i); });
+      svg.addEventListener('click', (e) => { const d = e.target.closest('.rp-dot'); if (d) { stop(); i = +d.dataset.i; show(i); } });
+      const onKey = (e) => { if (/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) && document.activeElement.id !== 'rp-range') return; if (e.key === 'ArrowRight' && i < events.length - 1) { stop(); show(++i); e.preventDefault(); } if (e.key === 'ArrowLeft' && i > 0) { stop(); show(--i); e.preventDefault(); } };
+      document.addEventListener('keydown', onKey);
+      app.onLeave(() => { stop(); document.removeEventListener('keydown', onKey); });
+      const hist = $('#rp-hist');
+      if (hist) hist.addEventListener('click', async () => {
+        hist.disabled = true; hist.textContent = '读取中…';
+        try {
+          const commits = (await gh.fileCommits(state.cfg, p.path, 40)).reverse();
+          const out = [];
+          for (const c of commits) out.push({ date: c.commit.committer.date, text: await gh.fileAt(state.cfg, p.path, c.sha) });
+          readmeHist = out.length ? out : null;
+          if (!readmeHist) $('#rp-readme').innerHTML = '<p class="muted">没有找到修改历史。</p>';
+          show(i);
+        } catch (e) { toast(e.message, 'err'); hist.disabled = false; hist.textContent = '加载项目卡片的历史版本'; }
+      });
+      show(0);
+    },
+  };
+}
+
+// ---------- "why" — find the records that explain a decision ----------
+function passagesOf(items, bodies) {
+  const docs = [];
+  for (const it of items) {
+    const body = bodies.get(it.path) ?? it.body;
+    const decision = it.subtype === 'decision';
+    paragraphs(body).forEach((para, i) => {
+      if (para.text.length < 12) return;
+      const me = /^我(\s|·|$)/.test(para.heading);
+      let boost = 1;
+      if (decision) boost *= 1.8;
+      if (/决定|原因|决策|取舍/.test(para.heading)) boost *= 1.6;
+      if (REASON_RE.test(para.text)) boost *= 1.3;
+      if (me) boost *= 0.8;
+      if (it.kind === 'project') boost *= 0.9;
+      docs.push({ id: `${it.path}#${i}`, text: `${it.title}\n${para.heading}\n${para.text}`, it, para, boost });
+    });
+  }
+  return docs;
+}
+
+export function whyView(params) {
+  const n = needData(); if (n) return n;
+  const qv = params.get('q') || '';
+  const proj = params.get('project') || '';
+  return {
+    title: '为什么',
+    html: `<div class="page-head"><h1>为什么</h1><p class="muted">问"当初为什么这样做"，从决策记录、会话记录和对话原文里找出原话，并标明出处。这里只负责找证据；想要一段总结，把结果交给 AI，它会只根据这些原文回答。</p></div>
+      <form id="wf" class="card why-form"><input id="wq" value="${esc(qv)}" placeholder="例如：为什么用 GitHub Pages 而不是自己的服务器？" autocomplete="off">
+        <select id="wp"><option value="">全部项目</option>${state.model.projects.map((p) => `<option value="${esc(p.slug)}" ${p.slug === proj ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select>
+        <button class="btn primary">找原因</button></form>
+      <div id="why-out"></div>`,
+    async mount(el) {
+      el.querySelector('#wf').addEventListener('submit', (e) => {
+        e.preventDefault();
+        const p = new URLSearchParams(); p.set('q', el.querySelector('#wq').value.trim()); if (el.querySelector('#wp').value) p.set('project', el.querySelector('#wp').value);
+        location.hash = '#/why?' + p.toString();
+      });
+      if (!qv) { el.querySelector('#wq').focus(); el.querySelector('#why-out').innerHTML = `<div class="card muted small why-tips"><b>可以这样问</b><ul><li>为什么数据和网页要分成两个仓库？</li><li>登录为什么不用第三方 OAuth？</li><li>当初为什么放弃了 SQLite？</li></ul>在命令行里，智能体用 <code>node tools/why.mjs "&lt;问题&gt;" --project &lt;项目&gt; --agent &lt;ID&gt;</code> 做同样的事。</div>`; return; }
+      const out = el.querySelector('#why-out');
+      const scope = state.model.items.filter((i) => ['project', 'session', 'doc', 'transcript', 'handoff'].includes(i.kind) && (!proj || i.project === proj));
+      out.innerHTML = '<p class="muted">正在读取全文…</p>';
+      const bodies = await fullBodies(scope.filter((i) => i.kind === 'transcript'), (d, t) => { out.innerHTML = `<p class="muted">正在读取对话原文全文 ${d}/${t}…</p>`; });
+      const docs = passagesOf(scope, bodies);
+      const idx = new Index(docs);
+      const seen = new Map();
+      const hits = idx.search(qv, { limit: 60 }).map((h) => ({ ...h, score: h.score * h.doc.boost })).sort((a, b) => b.score - a.score)
+        .filter((h) => { const k = h.doc.it.path; seen.set(k, (seen.get(k) || 0) + 1); return seen.get(k) <= 3; }).slice(0, 12);
+      if (!hits.length) { out.innerHTML = empty('没有找到相关记录。可能当时没有记下原因，或者换个说法再试试。'); return; }
+      const brief = `问题：${qv}\n\n下面是我第二大脑里的原始记录。请只根据这些原文回答"为什么"，每个结论后用 [编号] 标出来源；原文里没写原因的部分请直接说"记录里没有写原因"，不要猜。\n\n` +
+        hits.map((h, i) => `[${i + 1}] ${KIND[kindOf(h.doc.it)] || h.doc.it.kind} · ${fmtDate(h.doc.it.date) || '无日期'} · ${h.doc.it.path}${h.doc.para.heading ? ' › ' + h.doc.para.heading : ''}\n${h.doc.para.text}`).join('\n\n');
+      out.innerHTML = `<div class="section-head"><p class="muted">在 ${docs.length.toLocaleString()} 段文字里找到最相关的 ${hits.length} 段</p><button class="btn" id="brief">复制给 AI 总结</button></div>
+        <div class="why-list">${hits.map((h, i) => { const it = h.doc.it; return `<article class="card why-hit">
+          <div class="why-head"><span class="why-n">[${i + 1}]</span><span class="kind k-${kindOf(it)}">${KIND[kindOf(it)] || it.kind}</span><a href="${fileHref(it.path)}">${esc(it.title)}</a>
+            <span class="muted small">${esc([it.project ? projName(it.project) : '', agentName(it.agent), fmtDate(it.date)].filter(Boolean).join(' · '))}</span></div>
+          ${h.doc.para.heading ? `<div class="why-sec">${esc(h.doc.para.heading)}</div>` : ''}
+          <div class="why-text">${highlight(esc(h.doc.para.text.length > 900 ? h.doc.para.text.slice(0, 900) + '…' : h.doc.para.text), qv)}</div></article>`; }).join('')}</div>`;
+      out.querySelector('#brief').addEventListener('click', () => copy(brief, '已复制：问题和 12 段原文，粘贴给任何 AI 即可'));
+    },
+  };
+}
+
+// ---------- shared index for "search by meaning" and "similar content" ----------
+let semCache = { model: null, idx: null };
+function semanticIndex() {
+  if (semCache.model === state.model) return semCache.idx;
+  const docs = state.model.items.filter((i) => i.kind !== 'inbox').map((it) => ({
+    id: it.path, it,
+    text: `${it.title}\n${it.title}\n${it.tags.join(' ')}\n${(it.kind === 'transcript' ? it.body.replace(/^###\s+(我|AI)\b[^\n]*$/gm, '') : it.body).slice(0, 6000)}`,
+  }));
+  semCache = { model: state.model, idx: new Index(docs) };
+  return semCache.idx;
+}
+export function similarItems(path, limit = 6) {
+  return semanticIndex().similar(path, { limit, filter: (d) => d.it.kind !== 'project' || true });
+}
+
+// ---------- showcase: a public, privacy-scrubbed page for one project ----------
+export function showcaseView(params) {
+  const n = needData(); if (n) return n;
+  const list = state.model.projects.filter((p) => p.exists);
+  const slug = params.get('project') || (list[0] && list[0].slug) || '';
+  const p = project(slug);
+  if (!p) return { title: '作品集', html: empty('还没有项目。') };
+  const cfg = getConfig();
+  const chk = (id, label, on = true) => `<label class="check"><input type="checkbox" id="o-${id}" ${on ? 'checked' : ''}> ${label}</label>`;
+  return {
+    title: '作品集',
+    html: `<div class="page-head"><h1>作品集</h1><p class="muted">把一个项目整理成一页可以公开给别人看的介绍：只放你勾选的部分，对话原文一律不放，邮箱、本地路径、IP、密钥、私有仓库名会自动去掉。生成的是一个独立的 HTML 文件。</p></div>
+      <div class="sc-layout">
+        <form class="card form sc-form" id="sc">
+          <label>项目<select id="o-project">${list.map((x) => `<option value="${esc(x.slug)}" ${x.slug === slug ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></label>
+          <label>展示标题<input id="o-title" value="${esc(p.name)}"></label>
+          <label>一句话介绍<textarea id="o-intro" rows="3">${esc(plain(p.body.replace(/^#.*$/m, '').split(/^##/m)[0], 300))}</textarea></label>
+          <label>署名（可选）<input id="o-author" placeholder="例如：你的名字或网名"></label>
+          <div class="sc-checks"><b>包含哪些部分</b>${chk('stats', '数字概览')}${chk('tokens', '其中显示 token 用量', false)}${chk('about', '项目介绍')}${chk('progress', '做到了哪里（当前进展）')}${chk('decisions', '关键决策')}${chk('timeline', '历程（会话标题）')}${chk('agents', '显示用了哪些 AI')}${chk('next', '接下来（下一步）', false)}</div>
+          ${p.repos.length ? `<div class="sc-checks"><b>哪些仓库是公开的</b><span class="muted small">没勾的仓库名会被当成隐私去掉</span>${p.repos.map((r) => `<label class="check"><input type="checkbox" class="o-repo" value="${esc(r)}"> ${esc(r)}</label>`).join('')}</div>` : ''}
+          <label>额外要隐去的词（逗号分隔，例如真实姓名、公司名）<input id="o-hide"></label>
+          <p class="muted small" id="sc-hits"></p>
+          <div class="actions"><button type="button" class="btn primary" id="sc-dl">下载 HTML</button><button type="button" class="btn" id="sc-save">存进第二大脑</button></div>
+          <details class="rules"><summary>怎么公开发布到网上？</summary>
+            <p class="muted small">先点"存进第二大脑"，然后在第二大脑文件夹运行下面的命令。它会再检查一遍隐私、要你确认，然后发布到 <code>https://${esc(cfg.owner.toLowerCase())}.github.io/HyperBrain_UI/showcase/${esc(slug)}.html</code>。也可以把下载的 HTML 发给别人，或者放到任何网站上。</p>
+            <div class="ctx-line"><code id="sc-cmd">node tools/showcase.mjs publish ${esc(slug)}</code><button type="button" class="btn small" data-copy="sc-cmd">复制</button></div></details>
+        </form>
+        <section class="card sc-preview"><div class="section-head"><h2>预览</h2><span class="muted small">发布出去就是这个样子（会随系统切换深浅色）</span></div><div id="sc-host"></div></section>
+      </div>`,
+    async mount(el) {
+      const { buildShowcase } = await import('./showcase.js');
+      const $ = (s) => el.querySelector(s);
+      const host = $('#sc-host').attachShadow({ mode: 'open' });
+      let current = '';
+      const opts = () => {
+        const on = (id) => !!($('#o-' + id) && $('#o-' + id).checked);
+        const repos = [...el.querySelectorAll('.o-repo')];
+        return {
+          title: $('#o-title').value.trim(), intro: $('#o-intro').value.trim(), author: $('#o-author').value.trim(),
+          stats: on('stats'), tokens: on('tokens'), about: on('about'), progress: on('progress'), decisions: on('decisions'), timeline: on('timeline'), agents: on('agents'), next: on('next'), repos: true,
+          publicRepos: repos.filter((r) => r.checked).map((r) => r.value),
+          privateRepos: [`${cfg.owner}/${cfg.repo}`, ...repos.filter((r) => !r.checked).map((r) => r.value)],
+          hide: $('#o-hide').value.split(/[,，、]/).map((s) => s.trim()).filter(Boolean),
+        };
+      };
+      const update = () => {
+        const { html, hits } = buildShowcase(p, state.model, opts());
+        current = html;
+        host.innerHTML = html.replace(/^[\s\S]*?<style>/, '<style>').replace(/<\/head>\s*<body>/, '').replace(/<\/body>\s*<\/html>\s*$/, '').replace(':root{', ':host{display:block;').replace(':root{', ':host{').replace('html,body{', ':host{');
+        $('#sc-hits').textContent = hits ? `已自动去掉 ${hits} 处可能的隐私内容。` : '没有发现需要去掉的隐私内容。';
+      };
+      $('#o-project').addEventListener('change', (e) => { location.hash = '#/showcase?project=' + encodeURIComponent(e.target.value); });
+      $('#sc').addEventListener('input', update);
+      $('#sc').addEventListener('change', update);
+      $('#sc-dl').addEventListener('click', () => {
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(new Blob([current], { type: 'text/html' }));
+        a.download = `${slug}.html`;
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+      });
+      $('#sc-save').addEventListener('click', async () => {
+        const b = $('#sc-save'); b.disabled = true;
+        try {
+          await commitFiles([{ path: `showcase/${slug}.html`, content: current }], `web: 生成 ${slug} 的作品集页面`);
+          toast(`已存到第二大脑的 showcase/${slug}.html${state.mode === 'demo' ? '（示例模式）' : ''}`);
+        } catch (e) { toast(e.message, 'err'); }
+        b.disabled = false;
+      });
+      el.querySelectorAll('[data-copy]').forEach((b) => b.addEventListener('click', () => copy(el.querySelector('#' + b.dataset.copy).textContent)));
+      update();
     },
   };
 }

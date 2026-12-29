@@ -67,6 +67,8 @@ export const gh = {
     body: { message, content: utf8ToB64(text), branch: c.branch, ...(sha ? { sha } : {}) },
   }),
   commits: (fullName, n = 15) => request(`/repos/${fullName}/commits?per_page=${n}`),
+  fileCommits: (c, path, n = 40) => request(`/repos/${c.owner}/${c.repo}/commits?path=${encodeURIComponent(path)}&sha=${encodeURIComponent(c.branch)}&per_page=${n}`),
+  fileAt: async (c, path, ref) => b64ToUtf8((await request(`/repos/${c.owner}/${c.repo}/contents/${enc(path)}?ref=${encodeURIComponent(ref)}`)).content),
   // Git Data API: used to move many files in one atomic commit (renaming a project).
   ref: (c) => request(`/repos/${c.owner}/${c.repo}/git/ref/heads/${enc(c.branch)}`),
   commit: (c, sha) => request(`/repos/${c.owner}/${c.repo}/git/commits/${sha}`),
